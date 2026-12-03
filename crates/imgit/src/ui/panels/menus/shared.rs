@@ -1102,9 +1102,10 @@ mod tests {
         );
         let mut app = Application::with_config_directory(scratch.path().join("config"));
         app.open_repository(&folder.to_string_lossy());
+        let workdir = workdir_of(app.active().unwrap());
 
         let mut frames = TestFrames::new();
-        frames.draw(|cx| cherry_pick_item(&folder, &topic).click.unwrap()(cx, &mut app));
+        frames.draw(|cx| cherry_pick_item(&workdir, &topic).click.unwrap()(cx, &mut app));
         assert_eq!(
             app.active().unwrap().history.head_branch.as_deref(),
             Some("main")
@@ -1116,7 +1117,7 @@ mod tests {
         assert_eq!(git_ok(&folder, &["show", "HEAD:main.txt"]), "main");
         assert!(app.toasts.history()[0].title.contains("Cherry picked"));
 
-        frames.draw(|cx| revert_item(&folder, &picked).click.unwrap()(cx, &mut app));
+        frames.draw(|cx| revert_item(&workdir, &picked).click.unwrap()(cx, &mut app));
         assert_eq!(git_ok(&folder, &["rev-parse", "HEAD^"]), picked);
         assert!(!folder.join("topic.txt").exists());
         assert!(folder.join("main.txt").exists());
@@ -1141,10 +1142,11 @@ mod tests {
         let second = git_ok(&folder, &["rev-parse", "HEAD"]);
         let mut app = Application::with_config_directory(scratch.path().join("config"));
         app.open_repository(&folder.to_string_lossy());
-        assert!(compare_items(&folder, app.active().unwrap(), &base).is_empty());
+        let workdir = workdir_of(app.active().unwrap());
+        assert!(compare_items(&workdir, app.active().unwrap(), &base).is_empty());
 
         let mut frames = TestFrames::new();
-        let checkout = checkout_commit_item(&folder, &base, true);
+        let checkout = checkout_commit_item(&workdir, &base, true);
         assert_eq!(checkout.label, "this commit");
         frames.draw(|cx| checkout.click.unwrap()(cx, &mut app));
         assert!(app.active().unwrap().history.detached);
@@ -1164,7 +1166,7 @@ mod tests {
         let state = app.active_mut().unwrap();
         state.refresh();
         state.compare_sha = Some(second.clone());
-        let items = compare_items(&folder, state, &base);
+        let items = compare_items(&workdir, state, &base);
         assert_eq!(items.len(), 1);
         frames.draw(|cx| items.into_iter().next().unwrap().click.unwrap()(cx, &mut app));
         let state = app.active().unwrap();

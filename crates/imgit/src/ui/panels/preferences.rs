@@ -324,11 +324,11 @@ mod tests {
         }
 
         frames.click_left(field, |cx| draw_preferences(cx, &mut app, size));
-        frames.set_key(Key::ModCtrl, true);
+        frames.set_key(frames.shortcut_modifier(), true);
         frames.set_key(Key::A, true);
         frames.draw(|cx| draw_preferences(cx, &mut app, size));
         frames.set_key(Key::A, false);
-        frames.set_key(Key::ModCtrl, false);
+        frames.set_key(frames.shortcut_modifier(), false);
         frames.draw(|cx| draw_preferences(cx, &mut app, size));
         frames.type_text("999");
         frames.draw(|cx| draw_preferences(cx, &mut app, size));

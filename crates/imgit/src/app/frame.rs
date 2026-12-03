@@ -301,7 +301,9 @@ impl Application {
     fn draw_menu_bar(&mut self, cx: &mut Cx<'_>) {
         if has_native_menu_bar() {
             #[cfg(target_os = "macos")]
-            crate::app_menu::draw_native_menu_bar(cx, self);
+            if cx.shell.window.window_handle().is_ok() {
+                crate::app_menu::draw_native_menu_bar(cx, self);
+            }
             return;
         }
         let ui = cx.ui;
@@ -646,7 +648,8 @@ mod tests {
         for _ in 0..2 {
             frames.draw(|cx| app.draw_frame(cx));
         }
-        keystroke(&mut frames, &mut app, &[Key::ModCtrl, Key::F]);
+        let modifier = frames.shortcut_modifier();
+        keystroke(&mut frames, &mut app, &[modifier, Key::F]);
         assert!(app.active().unwrap().search_open);
         frames.draw(|cx| app.draw_frame(cx));
         frames.type_text("needle");
@@ -674,7 +677,8 @@ mod tests {
         for _ in 0..2 {
             frames.draw(|cx| app.draw_frame(cx));
         }
-        keystroke(&mut frames, &mut app, &[Key::ModCtrl, Key::B]);
+        let modifier = frames.shortcut_modifier();
+        keystroke(&mut frames, &mut app, &[modifier, Key::B]);
         let inline = app.active().unwrap().inline_ref.as_ref().unwrap();
         assert_eq!(inline.sha, first);
         assert!(inline.checkout);

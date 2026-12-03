@@ -158,6 +158,15 @@ impl TestFrames {
         self.context.io_mut().add_key_event(key, down);
     }
 
+    /// The shortcut modifier to send to ImGui before it swaps Ctrl and Super on macOS.
+    pub(crate) fn shortcut_modifier(&self) -> Key {
+        if self.context.io().config_macosx_behaviors() {
+            Key::ModSuper
+        } else {
+            Key::ModCtrl
+        }
+    }
+
     pub(crate) fn scroll_vertical(&mut self, notches: f32) {
         self.context.io_mut().add_mouse_wheel_event([0.0, notches]);
     }

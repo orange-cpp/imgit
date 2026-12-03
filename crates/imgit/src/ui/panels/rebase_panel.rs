@@ -1059,14 +1059,14 @@ mod tests {
             draw(&mut frames, app, state);
             assert_eq!(state.rebase.selected, Some(2));
 
-            frames.set_key(Key::ModCtrl, true);
+            frames.set_key(frames.shortcut_modifier(), true);
             frames.set_key(Key::DownArrow, true);
             draw(&mut frames, app, state);
             assert_eq!(state.rebase.selected, Some(1));
             assert_eq!(state.rebase.steps[1].summary, "third");
             assert_eq!(state.rebase.steps[2].summary, "second");
             frames.set_key(Key::DownArrow, false);
-            frames.set_key(Key::ModCtrl, false);
+            frames.set_key(frames.shortcut_modifier(), false);
             draw(&mut frames, app, state);
 
             frames.set_key(Key::DownArrow, true);

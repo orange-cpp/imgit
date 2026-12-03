@@ -895,7 +895,7 @@ mod tests {
             assert!(state.status.unstaged.is_empty());
             assert_eq!(state.status.staged[0].path, "file.txt");
 
-            frames.set_key(Key::ModCtrl, true);
+            frames.set_key(frames.shortcut_modifier(), true);
             frames.set_key(Key::Enter, true);
             frames.draw(|cx| draw(cx, app, state));
             assert_ne!(state.history.head_sha.as_deref(), Some(base.as_str()));

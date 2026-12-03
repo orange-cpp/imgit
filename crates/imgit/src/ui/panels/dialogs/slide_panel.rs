@@ -833,11 +833,11 @@ mod tests {
             assert_eq!(original.recorded.as_deref(), Some(dependency_head.as_str()));
 
             frames.click_left(origin + vec2(60.0, 96.0), |cx| draw(cx, app, state));
-            frames.set_key(Key::ModCtrl, true);
+            frames.set_key(frames.shortcut_modifier(), true);
             frames.set_key(Key::A, true);
             frames.draw(|cx| draw(cx, app, state));
             frames.set_key(Key::A, false);
-            frames.set_key(Key::ModCtrl, false);
+            frames.set_key(frames.shortcut_modifier(), false);
             frames.draw(|cx| draw(cx, app, state));
             frames.type_text(update_url);
             frames.draw(|cx| draw(cx, app, state));

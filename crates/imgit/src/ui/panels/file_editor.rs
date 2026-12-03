@@ -463,11 +463,11 @@ mod tests {
             assert!(edit.crlf);
             assert!(!edit.is_dirty());
 
-            frames.set_key(Key::ModCtrl, true);
+            frames.set_key(frames.shortcut_modifier(), true);
             frames.set_key(Key::A, true);
             frames.draw(|cx| draw(cx, app, state));
             frames.set_key(Key::A, false);
-            frames.set_key(Key::ModCtrl, false);
+            frames.set_key(frames.shortcut_modifier(), false);
             frames.draw(|cx| draw(cx, app, state));
             frames.type_text("Edited");
             frames.draw(|cx| draw(cx, app, state));
@@ -485,7 +485,7 @@ mod tests {
                 b"Before\r\nSecond\r\n"
             );
 
-            frames.set_key(Key::ModCtrl, true);
+            frames.set_key(frames.shortcut_modifier(), true);
             frames.set_key(Key::S, true);
             frames.draw(|cx| draw(cx, app, state));
             assert!(state.file_edit.is_none());

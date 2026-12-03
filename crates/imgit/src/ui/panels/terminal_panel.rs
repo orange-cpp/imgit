@@ -1321,12 +1321,12 @@ mod tests {
         draw(&mut frames, &mut app, &mut session);
         assert_eq!(selection_text(&session).as_deref(), Some("alpha"));
 
-        frames.set_key(Key::ModCtrl, true);
+        frames.set_key(frames.shortcut_modifier(), true);
         frames.set_key(Key::C, true);
         draw(&mut frames, &mut app, &mut session);
         assert!(session.selection.is_none());
         frames.set_key(Key::C, false);
-        frames.set_key(Key::ModCtrl, false);
+        frames.set_key(frames.shortcut_modifier(), false);
         draw(&mut frames, &mut app, &mut session);
         assert_eq!(session.pending_input, "\x1b[I");
 

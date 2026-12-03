@@ -709,19 +709,23 @@ mod tests {
         let mut app = Application::with_config_directory(scratch.path().join("config"));
         app.open_repository(&repo.workdir().to_string_lossy());
         let mut frames = TestFrames::new();
+        let link = app
+            .active()
+            .unwrap()
+            .history
+            .worktrees
+            .iter()
+            .find(|tree| tree.name == "linked")
+            .unwrap()
+            .clone();
+        assert_eq!(
+            std::fs::canonicalize(&link.path).unwrap(),
+            path.canonicalize().unwrap()
+        );
 
         choose(&mut frames, &mut app, "Remove worktree", |cx, app| {
-            app.with_active(|app, state| {
-                let link = state
-                    .history
-                    .worktrees
-                    .iter()
-                    .find(|tree| Path::new(&tree.path) == path)
-                    .unwrap()
-                    .clone();
-                worktree_menu(cx, app, state, &link)
-            })
-            .unwrap()
+            app.with_active(|app, state| worktree_menu(cx, app, state, &link))
+                .unwrap()
         });
         assert!(app.dialog.is(DialogKind::Confirm));
         assert!(app.dialog.message.contains("its branch stays"));
@@ -732,7 +736,7 @@ mod tests {
         let operation = app.active().unwrap().async_op.as_ref().unwrap();
         assert_eq!(operation.args.len(), 4);
         assert_eq!(operation.args[..3], ["worktree", "remove", "--"]);
-        assert_eq!(Path::new(&operation.args[3]), path);
+        assert_eq!(operation.args[3], link.path);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while app.active().unwrap().busy() {
             assert!(
@@ -744,13 +748,7 @@ mod tests {
         }
         assert!(!path.exists());
         let state = app.active().unwrap();
-        assert!(
-            state
-                .history
-                .worktrees
-                .iter()
-                .all(|tree| Path::new(&tree.path) != path)
-        );
+        assert!(state.history.worktrees.is_empty());
         assert_eq!(state.find_ref("refs/heads/topic").unwrap().target, sha);
     }
 
