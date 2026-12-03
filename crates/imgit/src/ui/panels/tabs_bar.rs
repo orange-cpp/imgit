@@ -21,7 +21,7 @@ use crate::ui::panels::tab_popovers::{
     draw_notifications_popover, draw_profile_popover, draw_tabs_list_popover,
 };
 use crate::ui::widgets::contains_ci;
-use crate::ui::{Cx, Icon, Vec2, raw, vec2};
+use crate::ui::{Cx, Icon, Rect, Vec2, raw, vec2};
 use crate::window::CursorShape;
 
 // .tabs-bar .tab: padding 0 25px 0 20px, icon, 6px, Open Sans Semibold 14px. Selected and hovered tabs get
@@ -31,11 +31,15 @@ const TAB_PADDING_RIGHT: f32 = 25.0;
 const TAB_ICON_GAP: f32 = 6.0;
 const TAB_FONT: f32 = 14.0;
 const TAB_ICON_EM: f32 = 12.0;
+const BAR_ICON_SIZE: f32 = 28.0;
+const ADD_BUTTON_OFFSET: f32 = 21.5;
+const TABS_LIST_OFFSET: f32 = 90.5;
 
 /// The tabs bar's state between frames (the C++ function-local statics).
 #[derive(Default)]
 pub struct State {
     drag: TabDrag,
+    scroll: TabScroll,
     /// The New Tab page's search box.
     filter: String,
 }
@@ -52,9 +56,6 @@ struct TabDrag {
     /// The press, from the tab's left edge.
     grab: f32,
     width: f32,
-    /// The repository tabs' extent, from the last frame.
-    strip_min: f32,
-    strip_max: f32,
 }
 
 impl TabDrag {
@@ -66,14 +67,49 @@ impl TabDrag {
 
 /// The slot tab `index` (shown with its left edge at `shown`, `width` wide) swaps into: a neighbour once its
 /// leading edge passes that neighbour's centre.
-fn drag_target(index: usize, shown: f32, width: f32, slots: &[f32], widths: &[f32]) -> usize {
-    let centre_of = |n: usize| slots[n] + widths[n] / 2.0;
-    if index > 0 && shown < centre_of(index - 1) {
+fn drag_target(index: usize, shown: f32, width: f32, centres: &[f32]) -> usize {
+    if index > 0 && shown < centres[index - 1] {
         index - 1
-    } else if index + 1 < slots.len() && shown + width > centre_of(index + 1) {
+    } else if index + 1 < centres.len() && shown + width > centres[index + 1] {
         index + 1
     } else {
         index
+    }
+}
+
+#[derive(Default)]
+struct TabScroll {
+    offset: f32,
+    /// The active tab's span and viewport width when it was last brought into view.
+    revealed: Option<(ActiveTabSpan, f32)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct ActiveTabSpan {
+    id: u64,
+    left: f32,
+    width: f32,
+}
+
+impl TabScroll {
+    fn update(
+        &mut self,
+        viewport_width: f32,
+        content_width: f32,
+        active: Option<ActiveTabSpan>,
+        wheel_delta: f32,
+    ) {
+        if let Some(active) = active {
+            let revealed = Some((active, viewport_width));
+            if self.revealed != revealed {
+                // A tab wider than the viewport is aligned to its left edge.
+                let min_offset = active.left + (active.width - viewport_width).min(0.0);
+                self.offset = self.offset.clamp(min_offset, active.left);
+                self.revealed = revealed;
+            }
+        }
+        self.offset =
+            (self.offset + wheel_delta).clamp(0.0, (content_width - viewport_width).max(0.0));
     }
 }
 
@@ -94,7 +130,6 @@ struct TabOutcome {
     clicked: bool,
     /// The mouse is down on it.
     held: bool,
-    width: f32,
     /// Closed by its x or a middle click.
     close: bool,
     /// Right-clicked.
@@ -105,8 +140,7 @@ struct TabOutcome {
 /// drawn this far from its slot (a dragged tab).
 struct TabItem<'a> {
     id: &'a str,
-    icon: Icon,
-    label: &'a str,
+    label: &'a TabLabel,
     active: bool,
     closable: bool,
     index: usize,
@@ -116,10 +150,42 @@ struct TabItem<'a> {
     offset: f32,
 }
 
+struct TabLabel {
+    text: String,
+    text_width: f32,
+    icon_width: f32,
+    width: f32,
+}
+
+impl TabLabel {
+    fn new(cx: &Cx<'_>, text: String, plain: bool) -> Self {
+        let (font, icon_width, gap) = if plain {
+            (cx.fonts.regular, 0.0, 0.0)
+        } else {
+            (
+                cx.fonts.semibold,
+                cx.icon_width(Icon::Branch, cx.px(TAB_ICON_EM)),
+                cx.px(TAB_ICON_GAP),
+            )
+        };
+        let text_width = cx.text_size(font, TAB_FONT, &text).x.min(cx.px(200.0));
+        Self {
+            text,
+            text_width,
+            icon_width,
+            width: cx.px(TAB_PADDING_LEFT)
+                + icon_width
+                + gap
+                + text_width
+                + cx.px(TAB_PADDING_RIGHT),
+        }
+    }
+}
+
 fn tab_item(
     cx: &mut Cx<'_>,
     draw: DrawList<'_>,
-    x: &mut f32,
+    slot_x: f32,
     y: f32,
     height: f32,
     item: &TabItem<'_>,
@@ -131,21 +197,12 @@ fn tab_item(
     } else {
         cx.fonts.semibold
     };
-    let icon_w = if item.plain {
-        0.0
-    } else {
-        cx.icon_width(item.icon, cx.px(TAB_ICON_EM))
-    };
+    let icon_w = item.label.icon_width;
     let gap = if item.plain { 0.0 } else { cx.px(TAB_ICON_GAP) };
-    let text_w = cx.text_size(font, TAB_FONT, item.label).x.min(cx.px(200.0));
-    let tab_width = cx.px(TAB_PADDING_LEFT) + icon_w + gap + text_w + cx.px(TAB_PADDING_RIGHT);
-    let slot_x = *x;
-    let mut outcome = TabOutcome {
-        width: tab_width,
-        ..TabOutcome::default()
-    };
+    let tab_width = item.label.width;
+    let mut outcome = TabOutcome::default();
 
-    cx.set_cursor(vec2(*x, y));
+    cx.set_cursor(vec2(slot_x, y));
     let _id = ui.push_id(item.id);
     let _index = ui.push_id(item.index);
     if item.closable {
@@ -159,7 +216,7 @@ fn tab_item(
     outcome.held = ui.is_item_active();
     outcome.clicked = ui.is_item_clicked_with_button(MouseButton::Left);
     // The rest draws where the tab is shown; the layout keeps its slot.
-    *x += item.offset;
+    let x = slot_x + item.offset;
     if item.closable && ui.is_item_clicked_with_button(MouseButton::Middle) {
         outcome.close = true;
     }
@@ -173,15 +230,15 @@ fn tab_item(
     );
     if bg_t > 0.0 {
         draw.add_rect_filled_corners(
-            vec2(*x, y),
-            vec2(*x + tab_width, y + height),
+            vec2(x, y),
+            vec2(x + tab_width, y + height),
             p.toolbar_bg1.with_alpha(bg_t),
             cx.px(4.0),
             DrawFlags::ROUND_TOP,
         );
     }
     let mid = y + height / 2.0;
-    let icon_x = *x + cx.px(TAB_PADDING_LEFT);
+    let icon_x = x + cx.px(TAB_PADDING_LEFT);
     if !item.plain {
         let color = if item.active {
             Ink(0.35).of(p)
@@ -190,7 +247,7 @@ fn tab_item(
         };
         cx.draw_icon(
             draw,
-            item.icon,
+            Icon::Branch,
             vec2(icon_x + icon_w / 2.0, mid),
             cx.px(TAB_ICON_EM),
             color,
@@ -202,16 +259,16 @@ fn tab_item(
         font,
         TAB_FONT,
         vec2(icon_x + icon_w + gap, mid - line_h / 2.0),
-        text_w + 1.0,
+        item.label.text_width + 1.0,
         if item.active {
             p.text_selected
         } else {
             p.text_secondary
         },
-        item.label,
+        &item.label.text,
     );
     if item.closable && (item.active || hovered) {
-        let close_x = *x + tab_width - cx.px(13.0);
+        let close_x = x + tab_width - cx.px(13.0);
         let side = cx.px(16.0);
         cx.set_cursor(vec2(close_x - side / 2.0, mid - side / 2.0));
         ui.invisible_button("##close", vec2(side, side));
@@ -238,11 +295,11 @@ fn tab_item(
         // As in the C++: the tooltip of the last item (the close button, when the tab shows one).
         cx.tooltip(tip);
     }
-    *x = slot_x + tab_width;
     if item.divider && !item.active {
+        let divider_x = slot_x + tab_width - 0.5;
         draw.add_line(
-            vec2(*x - 0.5, y + height * 0.1),
-            vec2(*x - 0.5, y + height * 0.9),
+            vec2(divider_x, y + height * 0.1),
+            vec2(divider_x, y + height * 0.9),
             p.section_border.with_alpha(p.section_border.a * 0.5),
             1.0,
         );
@@ -266,7 +323,7 @@ impl BarIcon<'_> {
     fn show(self, cx: &mut Cx<'_>) -> bool {
         let ui = cx.ui;
         let p = cx.palette;
-        let side = cx.px(28.0);
+        let side = cx.px(BAR_ICON_SIZE);
         let min = self.center - vec2(side / 2.0, side / 2.0);
         cx.set_cursor(min);
         let pressed = ui.invisible_button(self.id, vec2(side, side));
@@ -310,48 +367,49 @@ fn save_tab_groups(app: &Application) {
     }
 }
 
-/// A tab group's label in front of its tabs: a rounded plate in the group's colour holding its name (and its
-/// tab count while collapsed). A click collapses or expands the group, a right-click opens its menu.
+struct GroupHeading {
+    group: TabGroup,
+    text: String,
+    text_width: f32,
+    left: f32,
+}
+
+/// A group's label shows its name, plus the number of tabs when collapsed.
 fn group_label(
     cx: &mut Cx<'_>,
     draw: DrawList<'_>,
-    x: &mut f32,
+    heading: &GroupHeading,
+    scroll: f32,
     bar: Bar,
     app: &mut Application,
-    (name, tab_count): (&str, usize),
     events: &mut BarEvents,
 ) {
-    let Some(group) = app.find_tab_group(name) else {
-        return;
-    };
-    let (color, collapsed) = (group.color, group.collapsed);
+    let TabGroup {
+        name,
+        color,
+        collapsed,
+    } = &heading.group;
     let ui = cx.ui;
     let p = cx.palette;
     let font = cx.fonts.semibold;
-    let label = if collapsed {
-        format!("{name}  {tab_count}")
-    } else {
-        name.to_owned()
-    };
-    let text_w = cx
-        .text_size(font, FONT_SIZE_SMALL, &label)
-        .x
-        .min(cx.px(160.0));
-    let w = text_w + cx.px(16.0);
+    let w = heading.text_width + cx.px(16.0);
     let h = cx.px(20.0);
     let min = vec2(
-        *x + cx.px(6.0),
+        heading.left - scroll,
         (bar.origin.y + (bar.height - h) / 2.0).round(),
     );
     let max = min + vec2(w, h);
+    if !ui.is_rect_visible_min_max(min, max) {
+        return;
+    }
     cx.set_cursor(min);
     let clicked = {
         let _group = ui.push_id("##tab_group");
-        let _name = ui.push_id(name);
+        let _name = ui.push_id(name.as_str());
         ui.invisible_button("##label", vec2(w, h))
     };
     let hovered = ui.is_item_hovered();
-    let plate = p.graph_color(color as i32);
+    let plate = p.graph_color(*color as i32);
     draw.add_rect_filled(
         min,
         max,
@@ -364,12 +422,12 @@ fn group_label(
         font,
         FONT_SIZE_SMALL,
         vec2(min.x + cx.px(8.0), min.y + (h - line_h) / 2.0),
-        text_w + 1.0,
+        heading.text_width + 1.0,
         p.text_inverse,
-        &label,
+        &heading.text,
     );
     if hovered {
-        cx.tooltip(if collapsed {
+        cx.tooltip(if *collapsed {
             "Expand group"
         } else {
             "Collapse group"
@@ -384,7 +442,65 @@ fn group_label(
     if hovered && ui.is_mouse_released(MouseButton::Right) {
         events.menu_group = Some(name.to_owned());
     }
-    *x = max.x + cx.px(4.0);
+}
+
+struct TabSlot {
+    left: f32,
+    label: Option<TabLabel>,
+    heading: Option<GroupHeading>,
+    group_color: Option<usize>,
+}
+
+fn layout_repo_tabs(
+    cx: &Cx<'_>,
+    app: &Application,
+    drag: TabDrag,
+    mut x: f32,
+) -> (Vec<TabSlot>, f32) {
+    let mut slots = Vec::with_capacity(app.tabs.len());
+    let mut previous_group = None;
+    for (i, tab) in app.tabs.iter().enumerate() {
+        let group_name = tab.group.as_deref();
+        let group = group_name.and_then(|name| app.find_tab_group(name));
+        let heading = group.filter(|_| group_name != previous_group).map(|group| {
+            let name = &group.name;
+            let text = if group.collapsed {
+                let count = app.tabs[i..]
+                    .iter()
+                    .take_while(|tab| tab.group.as_deref() == group_name)
+                    .count();
+                format!("{name}  {count}")
+            } else {
+                name.clone()
+            };
+            let text_width = cx
+                .text_size(cx.fonts.semibold, FONT_SIZE_SMALL, &text)
+                .x
+                .min(cx.px(160.0));
+            let left = x + cx.px(6.0);
+            x = left + text_width + cx.px(16.0) + cx.px(4.0);
+            GroupHeading {
+                group: group.clone(),
+                text,
+                text_width,
+                left,
+            }
+        });
+        previous_group = group_name;
+        let hidden = group.is_some_and(|group| group.collapsed)
+            && app.active_tab != Some(i)
+            && !(drag.active && drag.index == Some(i));
+        let label = (!hidden).then(|| TabLabel::new(cx, app.tab_label(i), false));
+        let left = x;
+        x += label.as_ref().map_or(0.0, |label| label.width);
+        slots.push(TabSlot {
+            left,
+            label,
+            heading,
+            group_color: group.map(|group| group.color),
+        });
+    }
+    (slots, x)
 }
 
 /// The context menu of a tab group's label.
@@ -607,104 +723,106 @@ fn tabs_bar(cx: &mut Cx<'_>, app: &mut Application, state: &mut State) {
     }
 }
 
-fn bar_contents(
+fn draw_tab_strip(
     cx: &mut Cx<'_>,
     app: &mut Application,
     state: &mut State,
     bar: Bar,
+    strip_min: f32,
+    strip_max: f32,
     events: &mut BarEvents,
-) {
+) -> f32 {
     let ui = cx.ui;
     let p = cx.palette;
-    let Bar {
-        origin,
-        width,
-        height,
-        mid,
-    } = bar;
+    let Bar { origin, height, .. } = bar;
     let draw = cx.window_draw_list();
-    draw.add_rect_filled(origin, origin + vec2(width, height), p.toolbar_bg0, 0.0);
-
-    // Left: the window's own controls where the bar is the title bar (macOS), open-repo folder, repository
-    // tabs, +
-    let left = origin.x + cx.px(cx.shell.title_bar_inset());
-    let folder = BarIcon {
-        id: "##open_repo",
-        icon: Icon::Folder,
-        center: vec2(left + cx.px(21.0), mid),
-        em: 14.0,
-        color: p.text_secondary,
-        tip: "Repository Management",
-        active: app.repo_management_open,
-    };
-    if folder.show(cx) {
-        app.repo_management_open = !app.repo_management_open;
-    }
-    let mut x = left + cx.px(41.0);
     let tab_count = app.tabs.len();
     let mouse = cx.mouse_pos();
-    if state.drag.index.is_some_and(|index| index >= tab_count) {
+    if state.drag.index.is_some_and(|index| index >= tab_count)
+        || !ui.is_mouse_down(MouseButton::Left)
+    {
         state.drag = TabDrag::default();
     }
+
+    let (slots, repos_end) = layout_repo_tabs(cx, app, state.drag, strip_min);
+    let new_tab_label =
+        (app.new_tab_open || tab_count == 0).then(|| TabLabel::new(cx, "New Tab".to_owned(), true));
+    let content_end = repos_end + new_tab_label.as_ref().map_or(0.0, |label| label.width);
+    let active = if state.drag.active {
+        None
+    } else if let Some(index) = app.active_tab {
+        slots.get(index).and_then(|slot| {
+            slot.label.as_ref().map(|label| ActiveTabSpan {
+                id: app.tabs[index].id,
+                left: slot.left - strip_min,
+                width: label.width,
+            })
+        })
+    } else {
+        new_tab_label.as_ref().map(|label| ActiveTabSpan {
+            id: 0, // Repository tab IDs start at 1.
+            left: repos_end - strip_min,
+            width: label.width,
+        })
+    };
+    let clip = Rect::new(
+        vec2(strip_min, origin.y),
+        vec2(strip_max, origin.y + height),
+    );
+    let wheel_delta = if ui.is_window_hovered() && clip.contains(mouse) {
+        let io = ui.io();
+        let horizontal = io.mouse_wheel_h();
+        let wheel = if horizontal != 0.0 {
+            horizontal
+        } else {
+            io.mouse_wheel()
+        };
+        -wheel * cx.px(100.0)
+    } else {
+        0.0
+    };
+    state.scroll.update(
+        strip_max - strip_min,
+        content_end - strip_min,
+        active,
+        wheel_delta,
+    );
+    let scroll = state.scroll.offset;
+    let drag_max = (repos_end - scroll).min(strip_max);
+    let shown = state.drag.shown_x(mouse.x, strip_min, drag_max);
+
+    // The clip applies to both drawing and mouse hit testing.
+    let _clip = ui.push_clip_rect(clip.min, clip.max, true);
     // The dragged tab draws over the others.
     draw.channels_split(2);
     draw.channels_set_current(0);
-    let strip_min = x;
-    let mut slots: Vec<f32> = Vec::with_capacity(tab_count); // each tab's left edge
-    let mut widths: Vec<f32> = Vec::with_capacity(tab_count);
-    let mut held_tab: Option<(usize, f32)> = None;
-    let mut previous_group: Option<String> = None;
-    for i in 0..tab_count {
-        let dragging = state.drag.active && state.drag.index == Some(i);
-        // A group's label goes in front of each run of its tabs; a collapsed group hides them, but for the
-        // active (or dragged) one.
-        let group_name = app.tabs[i].group.clone();
-        let known = group_name
-            .as_deref()
-            .is_some_and(|name| app.find_tab_group(name).is_some());
-        if known && group_name != previous_group {
-            let run = app.tabs[i..]
-                .iter()
-                .take_while(|tab| tab.group == group_name)
-                .count();
-            if let Some(name) = group_name.as_deref() {
-                group_label(cx, draw, &mut x, bar, app, (name, run), events);
-            }
+    let mut held_tab = None;
+    for (i, slot) in slots.iter().enumerate() {
+        if let Some(heading) = &slot.heading {
+            group_label(cx, draw, heading, scroll, bar, app, events);
         }
-        let group: Option<TabGroup> = group_name
-            .as_deref()
-            .and_then(|name| app.find_tab_group(name))
-            .cloned();
-        previous_group = group_name;
-        if group
-            .as_ref()
-            .is_some_and(|group| group.collapsed && app.active_tab != Some(i) && !dragging)
-        {
-            slots.push(x);
-            widths.push(0.0);
+        let Some(label) = &slot.label else { continue };
+        let x = slot.left - scroll;
+        if state.drag.index != Some(i) && (x + label.width <= strip_min || x >= strip_max) {
             continue;
         }
-        let mut offset = 0.0;
-        if dragging {
-            offset = state
-                .drag
-                .shown_x(mouse.x, state.drag.strip_min, state.drag.strip_max)
-                - x;
+        let dragging = state.drag.active && state.drag.index == Some(i);
+        let offset = if dragging {
             draw.channels_set_current(1);
-        }
-        slots.push(x);
-        let label = app.tab_label(i);
+            shown - x
+        } else {
+            0.0
+        };
         let tip = app.tabs[i].workdir.to_string_lossy().into_owned();
         let outcome = tab_item(
             cx,
             draw,
-            &mut x,
+            x,
             origin.y,
             height,
             &TabItem {
                 id: "repo",
-                icon: Icon::Branch,
-                label: &label,
+                label,
                 active: app.active_tab == Some(i),
                 closable: true,
                 index: i,
@@ -723,19 +841,18 @@ fn bar_contents(
         if outcome.menu {
             events.menu_tab = Some(i);
         }
-        widths.push(outcome.width);
-        if let Some(group) = &group {
+        if let Some(color) = slot.group_color {
             // The group's colour along the tab's bottom edge.
-            let tab_left = slots[i] + offset;
+            let tab_left = x + offset;
             draw.add_rect_filled(
                 vec2(tab_left + cx.px(2.0), origin.y + height - cx.px(2.0)),
-                vec2(tab_left + outcome.width - cx.px(2.0), origin.y + height),
-                p.graph_color(group.color as i32),
+                vec2(tab_left + label.width - cx.px(2.0), origin.y + height),
+                p.graph_color(color as i32),
                 0.0,
             );
         }
         if outcome.held {
-            held_tab = Some((i, slots[i]));
+            held_tab = Some((i, x, label.width));
         }
         if dragging {
             draw.channels_set_current(0);
@@ -743,7 +860,7 @@ fn bar_contents(
     }
     draw.channels_merge();
     // The drag: picked up on the press, moving after 4px, dropped with the mouse.
-    if let Some((held, held_x)) = held_tab
+    if let Some((held, held_x, width)) = held_tab
         && state.drag.index.is_none()
     {
         state.drag = TabDrag {
@@ -751,45 +868,37 @@ fn bar_contents(
             active: false,
             press_x: mouse.x,
             grab: mouse.x - held_x,
-            width: widths[held],
-            ..TabDrag::default()
+            width,
         };
     }
-    if state.drag.index.is_some() {
-        state.drag.strip_min = strip_min;
-        state.drag.strip_max = x;
-        if !ui.is_mouse_down(MouseButton::Left) {
-            state.drag = TabDrag::default();
-        } else {
-            if !state.drag.active && (mouse.x - state.drag.press_x).abs() >= cx.px(4.0) {
-                state.drag.active = true;
-            }
-            if state.drag.active {
-                cx.set_drag_cursor(CursorShape::Move);
+    if let Some(index) = state.drag.index {
+        state.drag.active |= (mouse.x - state.drag.press_x).abs() >= cx.px(4.0);
+        if state.drag.active {
+            cx.set_drag_cursor(CursorShape::Move);
+            let centres: Vec<_> = slots
+                .iter()
+                .map(|slot| {
+                    slot.left + slot.label.as_ref().map_or(0.0, |label| label.width / 2.0) - scroll
+                })
+                .collect();
+            let visible_width = state.drag.width.min((drag_max - strip_min).max(0.0));
+            let to = drag_target(index, shown, visible_width, &centres);
+            if to != index {
+                app.move_tab(index, to);
+                state.drag.index = Some(to);
             }
         }
     }
-    if state.drag.active
-        && let Some(index) = state.drag.index
-    {
-        let shown = state.drag.shown_x(mouse.x, strip_min, x);
-        let to = drag_target(index, shown, state.drag.width, &slots, &widths);
-        if to != index {
-            app.move_tab(index, to);
-            state.drag.index = Some(to);
-        }
-    }
-    if app.new_tab_open || tab_count == 0 {
+    if let Some(label) = &new_tab_label {
         let outcome = tab_item(
             cx,
             draw,
-            &mut x,
+            repos_end - scroll,
             origin.y,
             height,
             &TabItem {
                 id: "new_tab",
-                icon: Icon::Plus,
-                label: "New Tab",
+                label,
                 active: app.active_tab.is_none(),
                 closable: true,
                 index: 0,
@@ -810,10 +919,72 @@ fn bar_contents(
             }
         }
     }
+    (content_end - scroll).min(strip_max)
+}
+
+fn bar_contents(
+    cx: &mut Cx<'_>,
+    app: &mut Application,
+    state: &mut State,
+    bar: Bar,
+    events: &mut BarEvents,
+) {
+    let ui = cx.ui;
+    let p = cx.palette;
+    let Bar {
+        origin,
+        width,
+        height,
+        mid,
+    } = bar;
+    let draw = cx.window_draw_list();
+    draw.add_rect_filled(origin, origin + vec2(width, height), p.toolbar_bg0, 0.0);
+
+    let left = origin.x + cx.px(cx.shell.title_bar_inset());
+    let folder = BarIcon {
+        id: "##open_repo",
+        icon: Icon::Folder,
+        center: vec2(left + cx.px(21.0), mid),
+        em: 14.0,
+        color: p.text_secondary,
+        tip: "Repository Management",
+        active: app.repo_management_open,
+    };
+    if folder.show(cx) {
+        app.repo_management_open = !app.repo_management_open;
+    }
+
+    let strip_min = left + cx.px(41.0);
+    let icon_half = cx.px(BAR_ICON_SIZE) / 2.0;
+    let add_space = cx.px(ADD_BUTTON_OFFSET) + icon_half;
+    let list_space = cx.px(TABS_LIST_OFFSET) + icon_half;
+    let profile_end = origin.x + width - cx.px(14.0);
+    let current = app.profiles.current().clone();
+    let font = cx.fonts.regular;
+    let avatar = cx.px(20.0);
+    let caret_w = cx.icon_width(Icon::CaretDown, cx.px(12.0));
+    let profile_overhead = avatar + cx.px(6.0) + cx.px(5.0) + caret_w;
+    // Leave room for tabs even when the active profile has a long name.
+    let name_budget =
+        profile_end - strip_min - profile_overhead - list_space - add_space - cx.px(102.0);
+    let full_name_width = cx.text_size(font, FONT_SIZE_SMALL, &current.name).x;
+    let text_w = if name_budget >= full_name_width {
+        full_name_width
+    } else if name_budget >= cx.text_size(font, FONT_SIZE_SMALL, "…").x {
+        name_budget
+    } else {
+        0.0
+    };
+    let w = profile_overhead + text_w;
+    let right = profile_end - w;
+    let controls_left = right - list_space;
+    let strip_max = (controls_left - add_space - cx.px(2.0)).max(strip_min);
+    let x = draw_tab_strip(cx, app, state, bar, strip_min, strip_max, events);
+
     let new_tab = BarIcon {
         id: "##new_tab",
         icon: Icon::Plus,
-        center: vec2(x + cx.px(21.5), mid),
+        center: vec2(x + cx.px(ADD_BUTTON_OFFSET), mid),
         em: 14.0,
         color: p.text_secondary,
         tip: "New Tab (Ctrl+T)",
@@ -822,19 +993,13 @@ fn bar_contents(
     if new_tab.show(cx) {
         app.new_tab_open = true;
         app.active_tab = None;
+        state.scroll.revealed = None;
     }
 
     // Right: tabs list, notifications, preferences, profile.
     let bright = Ink(0.9).of(p);
-    let mut right = origin.x + width;
     {
-        let current = app.profiles.current().clone();
-        let font = cx.fonts.regular;
-        let text_w = cx.text_size(font, FONT_SIZE_SMALL, &current.name).x;
-        let caret_w = cx.icon_width(Icon::CaretDown, cx.px(12.0));
-        let avatar = cx.px(20.0);
-        let w = avatar + cx.px(6.0) + text_w + cx.px(5.0) + caret_w;
-        let x0 = right - cx.px(14.0) - w;
+        let x0 = right;
         cx.set_cursor(vec2(x0, origin.y + cx.px(4.0)));
         ui.invisible_button("##profile", vec2(w, height - cx.px(8.0)));
         let hovered = ui.is_item_hovered();
@@ -861,11 +1026,12 @@ fn bar_contents(
             Some(cx.px(3.0)),
         );
         let line_h = cx.text_size(font, FONT_SIZE_SMALL, "A").y;
-        cx.draw_text(
+        cx.draw_text_ellipsis(
             draw,
             font,
             FONT_SIZE_SMALL,
             vec2(x0 + avatar + cx.px(6.0), mid - line_h / 2.0),
+            text_w,
             color,
             &current.name,
         );
@@ -880,7 +1046,6 @@ fn bar_contents(
             cx.open_popover("##profile_menu");
         }
         draw_profile_popover(cx, app, vec2(x0 + w, origin.y + cx.px(31.0)));
-        right = x0;
     }
     let prefs = BarIcon {
         id: "##prefs",
@@ -936,7 +1101,7 @@ fn bar_contents(
     let tabs_list = BarIcon {
         id: "##tabs_list",
         icon: Icon::ChevronDown,
-        center: vec2(right - cx.px(90.5), mid),
+        center: vec2(right - cx.px(TABS_LIST_OFFSET), mid),
         em: 16.0,
         color: bright,
         tip: "Tabs list (Ctrl + Shift + A)",
@@ -949,14 +1114,17 @@ fn bar_contents(
     draw_tabs_list_popover(
         cx,
         app,
-        vec2(right - cx.px(90.5) + cx.px(14.0), origin.y + cx.px(31.0)),
+        vec2(
+            right - cx.px(TABS_LIST_OFFSET) + icon_half,
+            origin.y + cx.px(31.0),
+        ),
     );
 
     // Where the bar is the title bar (macOS), its empty part, from the + to the right-hand icons, acts as one
     // (the platform takes the presses there); in window coordinates, which are the viewport's.
     let (viewport_pos, _) = raw::viewport(ui);
-    let empty_min = x + cx.px(33.0);
-    let empty_max = right - cx.px(103.0);
+    let empty_min = x + add_space;
+    let empty_max = controls_left;
     cx.shell.set_title_bar_drag_region(
         [empty_min - viewport_pos.x, origin.y - viewport_pos.y],
         [
@@ -1324,6 +1492,75 @@ mod tests {
     }
 
     #[test]
+    fn overflowing_tabs_scroll_and_leave_the_bar_controls_clickable() {
+        let (_scratch, _config, mut app) = named_tabs();
+        for index in 0..3 {
+            app.rename_tab(
+                index,
+                &format!("Repository {index} {}", "with a long name ".repeat(5)),
+            );
+        }
+        app.active_tab = Some(0);
+        let mut frames = TestFrames::new();
+        let mut first = Vec2::ZERO;
+        let mut add = Vec2::ZERO;
+        let mut preferences = Vec2::ZERO;
+        let draw = |cx: &mut Cx<'_>,
+                    app: &mut Application,
+                    positions: Option<(&mut Vec2, &mut Vec2, &mut Vec2)>| {
+            let ui = cx.ui;
+            ui.child_window("##narrow_tab_bar")
+                .size([620.0, 100.0])
+                .build(ui, || {
+                    if let Some((first, add, preferences)) = positions {
+                        let origin = cx.cursor();
+                        let middle = origin.y + cx.px(TABS_BAR_HEIGHT) / 2.0;
+                        let profile_width = cx.px(20.0)
+                            + cx.px(6.0)
+                            + cx.text_size(
+                                cx.fonts.regular,
+                                FONT_SIZE_SMALL,
+                                &app.profiles.current().name,
+                            )
+                            .x
+                            + cx.px(5.0)
+                            + cx.icon_width(Icon::CaretDown, cx.px(12.0));
+                        let profile_x = origin.x + cx.avail().x - cx.px(14.0) - profile_width;
+                        *first = vec2(origin.x + cx.px(65.0), middle);
+                        *add = vec2(
+                            profile_x - cx.px(TABS_LIST_OFFSET) - cx.px(BAR_ICON_SIZE + 2.0),
+                            middle,
+                        );
+                        *preferences = vec2(profile_x - cx.px(24.5), middle);
+                    }
+                    draw_tabs_bar(cx, app);
+                });
+        };
+        frames.draw(|cx| draw(cx, &mut app, Some((&mut first, &mut add, &mut preferences))));
+
+        frames.click_left(preferences, |cx| draw(cx, &mut app, None));
+        assert!(app.preferences_open);
+        assert_eq!(app.active_tab, Some(0));
+
+        app.active_tab = Some(2);
+        frames.draw(|cx| draw(cx, &mut app, None));
+        assert!(app.panels.tabs_bar.scroll.offset > 0.0);
+        frames.move_mouse(first.into());
+        frames.draw(|cx| draw(cx, &mut app, None));
+        frames.scroll_vertical(20.0);
+        frames.draw(|cx| draw(cx, &mut app, None));
+        assert_eq!(app.panels.tabs_bar.scroll.offset, 0.0);
+        frames.click_left(first, |cx| draw(cx, &mut app, None));
+        assert_eq!(app.active_tab, Some(0));
+
+        frames.click_left(add, |cx| draw(cx, &mut app, None));
+        assert!(app.new_tab_open);
+        assert_eq!(app.active_tab, None);
+        frames.draw(|cx| draw(cx, &mut app, None));
+        assert!(app.panels.tabs_bar.scroll.offset > 0.0);
+    }
+
+    #[test]
     fn clicking_a_group_label_collapses_and_persists_it() {
         use crate::ui::menu::{draw_menus, menu_open};
 
@@ -1593,18 +1830,17 @@ mod tests {
     #[test]
     fn a_dragged_tab_swaps_past_its_neighbours_centre() {
         // Three tabs 100 wide.
-        let slots = [0.0, 100.0, 200.0];
-        let widths = [100.0; 3];
-        assert_eq!(drag_target(1, 100.0, 100.0, &slots, &widths), 1);
+        let centres = [50.0, 150.0, 250.0];
+        assert_eq!(drag_target(1, 100.0, 100.0, &centres), 1);
         // Its left edge is left of the previous tab's centre (50).
-        assert_eq!(drag_target(1, 49.0, 100.0, &slots, &widths), 0);
-        assert_eq!(drag_target(1, 50.0, 100.0, &slots, &widths), 1);
+        assert_eq!(drag_target(1, 49.0, 100.0, &centres), 0);
+        assert_eq!(drag_target(1, 50.0, 100.0, &centres), 1);
         // Its right edge is right of the next tab's centre (250).
-        assert_eq!(drag_target(1, 151.0, 100.0, &slots, &widths), 2);
-        assert_eq!(drag_target(1, 150.0, 100.0, &slots, &widths), 1);
+        assert_eq!(drag_target(1, 151.0, 100.0, &centres), 2);
+        assert_eq!(drag_target(1, 150.0, 100.0, &centres), 1);
         // The ends have no neighbour beyond them.
-        assert_eq!(drag_target(0, -30.0, 100.0, &slots, &widths), 0);
-        assert_eq!(drag_target(2, 400.0, 100.0, &slots, &widths), 2);
+        assert_eq!(drag_target(0, -30.0, 100.0, &centres), 0);
+        assert_eq!(drag_target(2, 400.0, 100.0, &centres), 2);
     }
 
     #[test]
