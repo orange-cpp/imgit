@@ -24,7 +24,7 @@ jobs:
       contents: write
     uses: ./.github/workflows/build.yml
     with:
-      ref: ${{ github.event.release.tag_name || inputs.tag }}
+      ref: refs/tags/${{ github.event.release.tag_name || inputs.tag }}
       version: ${{ github.event.release.tag_name || inputs.tag }}
       upx: true
       release_tag: ${{ github.event.release.tag_name || inputs.tag }}

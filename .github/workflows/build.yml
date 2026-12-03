@@ -10,7 +10,7 @@ on:
         type: string
         default: ''
       version:
-        description: The version in the package names, such as v0.2.0 (the short sha when empty)
+        description: The release tag shown in the app and used in package names, such as v0.2.0
         type: string
         default: ''
       upx:
@@ -43,6 +43,7 @@ jobs:
             platform: macos-arm64
     env:
       CARGO_TERM_COLOR: always
+      IMGIT_VERSION: ${{ inputs.version }}
 
     steps:
       - uses: actions/checkout@v5
@@ -134,8 +135,7 @@ jobs:
         id: package
         shell: bash
         run: |
-          version="${{ inputs.version }}"
-          version="${version:-$(git rev-parse --short HEAD)}"
+          version="${IMGIT_VERSION:-$(git rev-parse --short HEAD)}"
           name="imgit-$version-${{ matrix.platform }}"
           mkdir -p "dist/$name/licenses"
           if [ "$RUNNER_OS" = Windows ]; then
