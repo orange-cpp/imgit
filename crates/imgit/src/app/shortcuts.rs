@@ -61,10 +61,7 @@ impl Application {
             self.terminal.focus_requested = self.show_terminal_panel;
         }
         // The repository shown, when there is one (its state may be out: the tab caches what is needed here).
-        let workdir = self
-            .active_tab
-            .and_then(|index| self.tabs.get(index))
-            .map(|tab| tab.workdir.clone());
+        let workdir = self.active_workdir().map(std::path::Path::to_path_buf);
         // Terminal tabs: new, close, next / previous, by number.
         if let Some(workdir) = workdir.as_deref()
             && self.show_terminal_panel
@@ -105,17 +102,31 @@ impl Application {
                 }
             }
             if chord(cx, CTRL, Key::T) {
-                self.active_tab = None;
+                self.open_new_tab();
+                return;
             }
             if chord(cx, CTRL | SHIFT, Key::T) {
                 self.reopen_closed_tab();
             }
-            if workdir.is_some()
-                && chord(cx, CTRL, Key::W)
-                && let Some(active) = self.active_tab
-            {
-                self.close_tab(active);
+            if chord(cx, CTRL, Key::W) {
+                self.close_active_tab();
                 return;
+            }
+            if workdir.is_none() || !cx.ui.io().want_text_input() {
+                if chord(cx, CTRL, Key::Tab) {
+                    self.select_adjacent_tab(1);
+                    return;
+                }
+                if chord(cx, CTRL | SHIFT, Key::Tab) {
+                    self.select_adjacent_tab(-1);
+                    return;
+                }
+                for (i, &key) in DIGITS.iter().enumerate().take(self.tabs.len()) {
+                    if chord(cx, CTRL, key) {
+                        self.active_tab = Some(i);
+                        return;
+                    }
+                }
             }
         }
         // While a text field or the terminal has the keyboard, keys are typing.
@@ -130,20 +141,6 @@ impl Application {
         }
         if chord(cx, CTRL, Key::K) {
             self.show_detail_panel = !self.show_detail_panel;
-        }
-        // From the New Tab page (-1) Ctrl+Tab goes to the first tab, Ctrl+Shift+Tab to the one before the last.
-        let count = self.tabs.len() as isize;
-        let current = self.active_tab.map_or(-1, |index| index as isize);
-        if chord(cx, CTRL, Key::Tab) && count > 0 {
-            self.active_tab = Some((current + 1).rem_euclid(count) as usize);
-        }
-        if chord(cx, CTRL | SHIFT, Key::Tab) && count > 0 {
-            self.active_tab = Some((current - 1).rem_euclid(count) as usize);
-        }
-        for (i, &key) in DIGITS.iter().enumerate().take(self.tabs.len()) {
-            if chord(cx, CTRL, key) {
-                self.active_tab = Some(i);
-            }
         }
         // Preferences and Repository Management cover the tab: its shortcuts would act on a hidden repository.
         if workdir.is_some() && !self.preferences_open && !self.repo_management_open {

@@ -79,11 +79,9 @@ pub fn bar_menu(cx: &Cx<'_>, index: usize) -> MenuItems {
 fn file_menu(cx: &Cx<'_>) -> MenuItems {
     separated_menu(vec![
         vec![
-            item(cx, "New &Tab", "Ctrl+T", |_, app| app.active_tab = None),
+            item(cx, "New &Tab", "Ctrl+T", |_, app| app.open_new_tab()),
             item(cx, "Close Tab", "Ctrl+W", |_, app| {
-                if let Some(active) = app.active_tab {
-                    app.close_tab(active);
-                }
+                app.close_active_tab();
             }),
             item(cx, "Reopen Closed &Tab", "Ctrl+Shift+T", |_, app| {
                 app.reopen_closed_tab();
@@ -353,7 +351,7 @@ mod tests {
         choose(&mut frames, &mut app, 3, &["Open Command Palette"]);
         assert!(app.fuzzy.open);
         choose(&mut frames, &mut app, 0, &["New Tab"]);
-        assert!(app.active_tab.is_none());
+        assert!(app.active_new_tab_id().is_some());
     }
 
     #[test]

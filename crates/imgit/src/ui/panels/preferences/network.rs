@@ -210,7 +210,7 @@ pub(super) fn connections_page(page: &mut Page<'_, '_>) {
     {
         let app = &mut *page.app;
         let mut remotes: Vec<(String, String)> = Vec::new();
-        for tab in &app.tabs {
+        for tab in app.tabs.iter().filter_map(|tab| tab.repo()) {
             if let Some(state) = tab.state.as_deref() {
                 for remote in &state.history.remotes {
                     remotes.push((state.repo.name().to_owned(), remote.url.clone()));

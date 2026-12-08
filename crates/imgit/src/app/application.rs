@@ -83,12 +83,11 @@ pub fn zoom_percent(zoom: f32) -> i32 {
 }
 
 pub struct Application {
-    /// The repository tabs. The active one's `state` is `None` while its panels draw (see the module docs).
+    /// Open tabs in strip order.
     pub tabs: Vec<Tab>,
-    /// `None`: the "New Tab" page.
+    /// `None`: the default New Tab page with no tab selected.
     pub active_tab: Option<usize>,
-    /// The "+" button's "New Tab" entry in the tabs bar.
-    pub new_tab_open: bool,
+    pub(crate) default_new_tab_filter: String,
     /// The tabs bar folder's Repository Management view.
     pub repo_management_open: bool,
     /// Popovers of the tabs bar asked for from elsewhere (a menu, the command palette); opened on its next
@@ -182,7 +181,7 @@ impl Application {
         let mut app = Self {
             tabs: Vec::new(),
             active_tab: None,
-            new_tab_open: false,
+            default_new_tab_filter: String::new(),
             repo_management_open: false,
             tabs_list_requested: false,
             notifications_requested: false,
@@ -291,7 +290,7 @@ impl Application {
         self.closed_tabs.clear();
         self.recent_repos.clear();
         self.active_tab = None;
-        self.new_tab_open = false;
+        self.default_new_tab_filter.clear();
         self.repo_management_open = false;
         self.dialog.close();
 

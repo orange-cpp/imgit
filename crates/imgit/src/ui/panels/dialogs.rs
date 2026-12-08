@@ -1474,13 +1474,13 @@ mod tests {
         submit_name(&mut frames, &mut app);
         assert_eq!(app.active_workdir(), Some(other.workdir()));
         assert!(!app.active().unwrap().busy());
-        let original = app.tabs[0].state.as_deref().unwrap();
+        let original = app.tabs[0].repo().unwrap().state.as_deref().unwrap();
         assert_eq!(
             original.async_op.as_ref().unwrap().args,
             ["push", "--set-upstream", "--", "backup", "main:review/main"],
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        while app.tabs[0].state.as_deref().unwrap().busy() {
+        while app.tabs[0].repo().unwrap().state.as_deref().unwrap().busy() {
             assert!(std::time::Instant::now() < deadline, "push timed out");
             app.poll_async();
             std::thread::sleep(std::time::Duration::from_millis(5));

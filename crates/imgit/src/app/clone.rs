@@ -34,6 +34,7 @@ pub struct PendingClone {
     pub url: String,
     pub attempt: Option<Credential>,
     pub progress: Arc<Mutex<CloneProgress>>,
+    picker: Option<u64>,
 }
 
 impl Application {
@@ -45,6 +46,17 @@ impl Application {
         url: String,
         destination: String,
         attempt: Option<Credential>,
+    ) {
+        self.start_clone_in_tab(parent, url, destination, attempt, self.active_new_tab_id());
+    }
+
+    fn start_clone_in_tab(
+        &mut self,
+        parent: String,
+        url: String,
+        destination: String,
+        attempt: Option<Credential>,
+        picker: Option<u64>,
     ) {
         let url = url.trim().to_owned();
         if url.is_empty() {
@@ -88,6 +100,7 @@ impl Application {
             url,
             attempt,
             progress,
+            picker,
         });
     }
 
@@ -127,6 +140,7 @@ impl Application {
             parent,
             url,
             attempt,
+            picker,
             ..
         } = clone;
         if output.exit_code == 0 {
@@ -135,7 +149,7 @@ impl Application {
             }
             self.toasts
                 .push_with_detail(ToastKind::Success, "Clone complete", destination.clone());
-            self.open_repository(&destination);
+            self.open_repository_in_tab(&destination, picker);
             self.offer_recursive_submodule_init();
             return;
         }
@@ -144,7 +158,7 @@ impl Application {
             &output.text,
             attempt.as_ref(),
             Box::new(move |app, credential| {
-                app.start_clone(parent, url, retry_destination, Some(credential));
+                app.start_clone_in_tab(parent, url, retry_destination, Some(credential), picker);
             }),
         );
         if !asked {

@@ -284,25 +284,33 @@ fn focus_up(focused: Option<usize>, len: usize) -> Option<usize> {
 /// What a row of the tabs list stands for.
 #[derive(Clone, PartialEq)]
 struct ListItem {
-    /// `None`: the New Tab page.
+    /// `None`: the New Tab action when no picker is open.
     tab: Option<usize>,
+    repository: bool,
     label: String,
 }
 
-/// The rows of the tabs list: every repository tab, then New Tab, those whose label has `search` in it.
-fn tabs_list_items(labels: impl IntoIterator<Item = String>, search: &str) -> Vec<ListItem> {
+/// The open tabs in strip order, filtered by label.
+fn tabs_list_items(
+    labels: impl IntoIterator<Item = (String, bool)>,
+    search: &str,
+) -> Vec<ListItem> {
     let mut items: Vec<ListItem> = labels
         .into_iter()
         .enumerate()
-        .map(|(index, label)| ListItem {
+        .map(|(index, (label, repository))| ListItem {
             tab: Some(index),
+            repository,
             label,
         })
         .collect();
-    items.push(ListItem {
-        tab: None,
-        label: "New Tab".to_owned(),
-    });
+    if items.iter().all(|item| item.repository) {
+        items.push(ListItem {
+            tab: None,
+            repository: false,
+            label: "New Tab".to_owned(),
+        });
+    }
     items.retain(|item| contains_ci(&item.label, search));
     items
 }
@@ -325,7 +333,13 @@ pub fn draw_tabs_list_popover(cx: &mut Cx<'_>, app: &mut Application, anchor_rig
 
 fn tabs_list(cx: &mut Cx<'_>, app: &mut Application, state: &mut State, anchor_right_bottom: Vec2) {
     let ui = cx.ui;
-    let items = tabs_list_items((0..app.tabs.len()).map(|i| app.tab_label(i)), &state.search);
+    let items = tabs_list_items(
+        app.tabs
+            .iter()
+            .enumerate()
+            .map(|(i, tab)| (app.tab_label(i), tab.repo().is_some())),
+        &state.search,
+    );
     let menu_h = 4.0 + 8.0 + 15.0 + 2.625 + 47.0 * items.len() as f32;
     let pos = vec2(
         anchor_right_bottom.x - cx.px(330.0),
@@ -466,7 +480,7 @@ fn tabs_list(cx: &mut Cx<'_>, app: &mut Application, state: &mut State, anchor_r
                     0.0,
                 );
                 let mut text_x = 13.0;
-                if item.tab.is_some() {
+                if item.repository {
                     if let Some(path) = svg_path("code-branch") {
                         cx.draw_svg_path(
                             draw,
@@ -490,23 +504,28 @@ fn tabs_list(cx: &mut Cx<'_>, app: &mut Application, state: &mut State, anchor_r
                     &item.label,
                 );
                 // The close "x" (far:times 17.5x14, text-secondary).
-                let x_center = vec2(menu_min.x + cx.px(308.25), row_min.y + cx.px(23.0));
-                cx.set_cursor(x_center - vec2(cx.px(10.0), cx.px(10.0)));
-                let close_clicked = ui.invisible_button("##close", vec2(cx.px(20.0), cx.px(20.0)));
-                cx.draw_fa_icon(
-                    draw,
-                    "far:times",
-                    x_center,
-                    cx.px(14.0),
-                    if ui.is_item_hovered() {
-                        Ink(1.0).of(p)
-                    } else {
-                        SECONDARY.of(p)
-                    },
-                );
-                if close_clicked {
-                    outcome.close = item.tab;
-                } else if clicked || (enter && state.focused == Some(i)) {
+                if let Some(index) = item.tab {
+                    let x_center = vec2(menu_min.x + cx.px(308.25), row_min.y + cx.px(23.0));
+                    cx.set_cursor(x_center - vec2(cx.px(10.0), cx.px(10.0)));
+                    let close_clicked =
+                        ui.invisible_button("##close", vec2(cx.px(20.0), cx.px(20.0)));
+                    cx.draw_fa_icon(
+                        draw,
+                        "far:times",
+                        x_center,
+                        cx.px(14.0),
+                        if ui.is_item_hovered() {
+                            Ink(1.0).of(p)
+                        } else {
+                            SECONDARY.of(p)
+                        },
+                    );
+                    if close_clicked {
+                        outcome.close = Some(index);
+                        continue;
+                    }
+                }
+                if clicked || (enter && state.focused == Some(i)) {
                     outcome.activate = Some(item.tab);
                 }
             }
@@ -521,9 +540,10 @@ fn tabs_list(cx: &mut Cx<'_>, app: &mut Application, state: &mut State, anchor_r
                 );
             }
             if let Some(tab) = outcome.activate {
-                app.active_tab = tab;
-                if tab.is_none() {
-                    app.new_tab_open = true; // the New Tab page needs its tab in the bar
+                if let Some(index) = tab {
+                    app.active_tab = Some(index);
+                } else if app.active_tab.is_some() {
+                    app.open_new_tab();
                 }
                 ui.close_current_popup();
             }
@@ -1378,7 +1398,7 @@ mod tests {
 
     #[test]
     fn the_tabs_list_ends_with_new_tab_and_follows_the_search() {
-        let labels = || ["alpha".to_owned(), "Beta".to_owned()];
+        let labels = || [("alpha".to_owned(), true), ("Beta".to_owned(), true)];
         let all = tabs_list_items(labels(), "");
         assert_eq!(all.len(), 3);
         assert_eq!(all[2].tab, None);
@@ -1391,6 +1411,18 @@ mod tests {
         let new_tab = tabs_list_items(labels(), "new");
         assert_eq!(new_tab.len(), 1);
         assert!(tabs_list_items(labels(), "zzz").is_empty());
+        let open = tabs_list_items(
+            [
+                ("New Tab".to_owned(), false),
+                ("Beta".to_owned(), true),
+                ("New Tab".to_owned(), false),
+            ],
+            "new",
+        );
+        assert_eq!(
+            open.iter().map(|item| item.tab).collect::<Vec<_>>(),
+            [Some(0), Some(2)]
+        );
     }
 
     #[test]

@@ -423,11 +423,10 @@ pub fn draw_repo_management(cx: &mut Cx<'_>, app: &mut Application, size: Vec2) 
     );
     if let Some(path) = events.close_tab {
         let wanted = normalized(&path);
-        if let Some(index) = app
-            .tabs
-            .iter()
-            .position(|tab| normalized(&tab.root_workdir.to_string_lossy()) == wanted)
-        {
+        if let Some(index) = app.tabs.iter().position(|tab| {
+            tab.repo()
+                .is_some_and(|repo| normalized(&repo.root_workdir.to_string_lossy()) == wanted)
+        }) {
             app.close_tab(index);
         }
     }
@@ -504,6 +503,7 @@ fn repo_management(
                 .tabs
                 .iter()
                 // the repository, not a submodule open in its tab
+                .filter_map(|tab| tab.repo())
                 .map(|tab| tab.root_workdir.to_string_lossy().into_owned())
                 .collect();
             let recent: Vec<String> = app
@@ -1160,8 +1160,8 @@ fn section_tools(
         );
         if clicked {
             if section == Section::Open {
-                while !app.tabs.is_empty() {
-                    app.close_tab(0);
+                while let Some(index) = app.tabs.iter().position(|tab| tab.repo().is_some()) {
+                    app.close_tab(index);
                 }
             } else {
                 app.recent_repos.clear();

@@ -10,7 +10,7 @@ use imgit_git::Author;
 
 use crate::app::application::Application;
 use crate::app::dialog::DialogKind;
-use crate::app::tabs::TabGroup;
+use crate::app::tabs::{TabContent, TabGroup};
 use crate::theme::{
     Color, FONT_SIZE_ROW, FONT_SIZE_SMALL, GRAPH_COLOR_COUNT, Ink, TABS_BAR_HEIGHT,
 };
@@ -40,11 +40,11 @@ const TABS_LIST_OFFSET: f32 = 90.5;
 pub struct State {
     drag: TabDrag,
     scroll: TabScroll,
-    /// The New Tab page's search box.
-    filter: String,
+    /// The New Tab page whose search box was last drawn.
+    search_tab: Option<u64>,
 }
 
-/// A repository tab held and moved 4px is dragged along the bar under the system's drag-and-drop cursor, over
+/// A tab held and moved 4px is dragged along the bar under the system's drag-and-drop cursor, over
 /// the other tabs, and swaps places with a neighbour once its leading edge passes that neighbour's centre.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct TabDrag {
@@ -139,11 +139,10 @@ struct TabOutcome {
 /// One tab of the bar. `plain`: the "New Tab" entry, no icon and the regular 14px font. `offset`: the tab is
 /// drawn this far from its slot (a dragged tab).
 struct TabItem<'a> {
-    id: &'a str,
+    id: usize,
     label: &'a TabLabel,
     active: bool,
     closable: bool,
-    index: usize,
     tip: Option<&'a str>,
     divider: bool,
     plain: bool,
@@ -204,7 +203,6 @@ fn tab_item(
 
     cx.set_cursor(vec2(slot_x, y));
     let _id = ui.push_id(item.id);
-    let _index = ui.push_id(item.index);
     if item.closable {
         ui.set_next_item_allow_overlap();
     }
@@ -224,10 +222,7 @@ fn tab_item(
         outcome.menu = true;
     }
     // transition: background-color .25s ease
-    let bg_t = cx.smooth(
-        &format!("##tab_bg{}{}", item.index, item.id),
-        item.active || hovered,
-    );
+    let bg_t = cx.smooth(&format!("##tab_bg{}", item.id), item.active || hovered);
     if bg_t > 0.0 {
         draw.add_rect_filled_corners(
             vec2(x, y),
@@ -358,7 +353,9 @@ impl BarIcon<'_> {
 
 /// The index of the repository tab opened on `workdir`, `None` when it is gone.
 fn tab_index_of(app: &Application, workdir: &Path) -> Option<usize> {
-    app.tabs.iter().position(|tab| tab.root_workdir == workdir)
+    app.tabs
+        .iter()
+        .position(|tab| tab.repo().is_some_and(|repo| repo.root_workdir == workdir))
 }
 
 fn save_tab_groups(app: &Application) {
@@ -368,6 +365,7 @@ fn save_tab_groups(app: &Application) {
 }
 
 struct GroupHeading {
+    first_tab_id: u64,
     group: TabGroup,
     text: String,
     text_width: f32,
@@ -405,7 +403,7 @@ fn group_label(
     cx.set_cursor(min);
     let clicked = {
         let _group = ui.push_id("##tab_group");
-        let _name = ui.push_id(name.as_str());
+        let _tab = ui.push_id(heading.first_tab_id as usize);
         ui.invisible_button("##label", vec2(w, h))
     };
     let hovered = ui.is_item_hovered();
@@ -451,23 +449,18 @@ struct TabSlot {
     group_color: Option<usize>,
 }
 
-fn layout_repo_tabs(
-    cx: &Cx<'_>,
-    app: &Application,
-    drag: TabDrag,
-    mut x: f32,
-) -> (Vec<TabSlot>, f32) {
+fn layout_tabs(cx: &Cx<'_>, app: &Application, drag: TabDrag, mut x: f32) -> (Vec<TabSlot>, f32) {
     let mut slots = Vec::with_capacity(app.tabs.len());
     let mut previous_group = None;
     for (i, tab) in app.tabs.iter().enumerate() {
-        let group_name = tab.group.as_deref();
+        let group_name = tab.group();
         let group = group_name.and_then(|name| app.find_tab_group(name));
         let heading = group.filter(|_| group_name != previous_group).map(|group| {
             let name = &group.name;
             let text = if group.collapsed {
                 let count = app.tabs[i..]
                     .iter()
-                    .take_while(|tab| tab.group.as_deref() == group_name)
+                    .take_while(|tab| tab.group() == group_name)
                     .count();
                 format!("{name}  {count}")
             } else {
@@ -480,6 +473,7 @@ fn layout_repo_tabs(
             let left = x + cx.px(6.0);
             x = left + text_width + cx.px(16.0) + cx.px(4.0);
             GroupHeading {
+                first_tab_id: tab.id,
                 group: group.clone(),
                 text,
                 text_width,
@@ -490,7 +484,7 @@ fn layout_repo_tabs(
         let hidden = group.is_some_and(|group| group.collapsed)
             && app.active_tab != Some(i)
             && !(drag.active && drag.index == Some(i));
-        let label = (!hidden).then(|| TabLabel::new(cx, app.tab_label(i), false));
+        let label = (!hidden).then(|| TabLabel::new(cx, app.tab_label(i), tab.repo().is_none()));
         let left = x;
         x += label.as_ref().map_or(0.0, |label| label.width);
         slots.push(TabSlot {
@@ -582,7 +576,7 @@ pub fn tab_naming_items(_cx: &mut Cx<'_>, app: &mut Application, index: usize) -
 }
 
 fn naming_items(app: &Application, index: usize) -> MenuItems {
-    let Some(tab) = app.tabs.get(index) else {
+    let Some(tab) = app.tabs.get(index).and_then(|tab| tab.repo()) else {
         return MenuItems::new();
     };
     let workdir = tab.root_workdir.clone();
@@ -744,10 +738,12 @@ fn draw_tab_strip(
         state.drag = TabDrag::default();
     }
 
-    let (slots, repos_end) = layout_repo_tabs(cx, app, state.drag, strip_min);
-    let new_tab_label =
-        (app.new_tab_open || tab_count == 0).then(|| TabLabel::new(cx, "New Tab".to_owned(), true));
-    let content_end = repos_end + new_tab_label.as_ref().map_or(0.0, |label| label.width);
+    let (slots, tabs_end) = layout_tabs(cx, app, state.drag, strip_min);
+    let default_tab_label = app
+        .active_tab
+        .is_none()
+        .then(|| TabLabel::new(cx, "New Tab".to_owned(), true));
+    let content_end = tabs_end + default_tab_label.as_ref().map_or(0.0, |label| label.width);
     let active = if state.drag.active {
         None
     } else if let Some(index) = app.active_tab {
@@ -759,9 +755,9 @@ fn draw_tab_strip(
             })
         })
     } else {
-        new_tab_label.as_ref().map(|label| ActiveTabSpan {
-            id: 0, // Repository tab IDs start at 1.
-            left: repos_end - strip_min,
+        default_tab_label.as_ref().map(|label| ActiveTabSpan {
+            id: 0, // Open tab IDs start at 1.
+            left: tabs_end - strip_min,
             width: label.width,
         })
     };
@@ -788,7 +784,7 @@ fn draw_tab_strip(
         wheel_delta,
     );
     let scroll = state.scroll.offset;
-    let drag_max = (repos_end - scroll).min(strip_max);
+    let drag_max = (tabs_end - scroll).min(strip_max);
     let shown = state.drag.shown_x(mouse.x, strip_min, drag_max);
 
     // The clip applies to both drawing and mouse hit testing.
@@ -813,7 +809,9 @@ fn draw_tab_strip(
         } else {
             0.0
         };
-        let tip = app.tabs[i].workdir.to_string_lossy().into_owned();
+        let tab = &app.tabs[i];
+        let repo = tab.repo();
+        let tip = repo.map(|repo| repo.workdir.to_string_lossy());
         let outcome = tab_item(
             cx,
             draw,
@@ -821,14 +819,13 @@ fn draw_tab_strip(
             origin.y,
             height,
             &TabItem {
-                id: "repo",
+                id: tab.id as usize,
                 label,
                 active: app.active_tab == Some(i),
                 closable: true,
-                index: i,
-                tip: Some(&tip),
+                tip: tip.as_deref(),
                 divider: app.active_tab != Some(i + 1),
-                plain: false,
+                plain: repo.is_none(),
                 offset,
             },
         );
@@ -889,35 +886,24 @@ fn draw_tab_strip(
             }
         }
     }
-    if let Some(label) = &new_tab_label {
-        let outcome = tab_item(
+    if let Some(label) = &default_tab_label {
+        tab_item(
             cx,
             draw,
-            repos_end - scroll,
+            tabs_end - scroll,
             origin.y,
             height,
             &TabItem {
-                id: "new_tab",
+                id: 0,
                 label,
-                active: app.active_tab.is_none(),
-                closable: true,
-                index: 0,
+                active: true,
+                closable: false,
                 tip: None,
                 divider: true,
                 plain: true,
                 offset: 0.0,
             },
         );
-        if outcome.clicked {
-            app.active_tab = None;
-        }
-        // The New Tab page is all there is without repositories, so it stays open then.
-        if outcome.close && tab_count > 0 {
-            app.new_tab_open = false;
-            if app.active_tab.is_none() {
-                app.active_tab = Some(tab_count - 1);
-            }
-        }
     }
     (content_end - scroll).min(strip_max)
 }
@@ -991,9 +977,7 @@ fn bar_contents(
         active: false,
     };
     if new_tab.show(cx) {
-        app.new_tab_open = true;
-        app.active_tab = None;
-        state.scroll.revealed = None;
+        app.open_new_tab();
     }
 
     // Right: tabs list, notifications, preferences, profile.
@@ -1137,12 +1121,37 @@ fn bar_contents(
 /// The New Tab page: a centred container (max 2000px, 40px 100px padding) holding Repositories (Open / Clone /
 /// Create, the search box, Recent).
 pub fn draw_new_tab_view(cx: &mut Cx<'_>, app: &mut Application, size: Vec2) {
+    let id = app.active_new_tab_id();
+    let Some(filter) = new_tab_filter(app, id) else {
+        return;
+    };
+    let mut filter = std::mem::take(filter);
     app.with_panel_state(
         |panels| &mut panels.tabs_bar,
-        |app, state| new_tab_view(cx, app, state, size),
+        |app, state| {
+            let page = Some(id.unwrap_or(0));
+            let focus_search = state.search_tab != page;
+            state.search_tab = page;
+            new_tab_view(cx, app, &mut filter, id.unwrap_or(0), focus_search, size);
+        },
     );
+    if let Some(saved) = new_tab_filter(app, id) {
+        *saved = filter;
+    }
 }
 
+fn new_tab_filter(app: &mut Application, id: Option<u64>) -> Option<&mut String> {
+    let Some(id) = id else {
+        return app
+            .active_tab
+            .is_none()
+            .then_some(&mut app.default_new_tab_filter);
+    };
+    match &mut app.tabs.iter_mut().find(|tab| tab.id == id)?.content {
+        TabContent::New { filter } => Some(filter),
+        TabContent::Repository(_) => None,
+    }
+}
 /// The page's text with its CSS box top at `box_top`: Chromium's baseline for `font_size`.
 fn text_at(
     cx: &Cx<'_>,
@@ -1212,7 +1221,14 @@ fn plain_button(
     (clicked, w)
 }
 
-fn new_tab_view(cx: &mut Cx<'_>, app: &mut Application, state: &mut State, size: Vec2) {
+fn new_tab_view(
+    cx: &mut Cx<'_>,
+    app: &mut Application,
+    filter: &mut String,
+    tab_id: u64,
+    focus_search: bool,
+    size: Vec2,
+) {
     let ui = cx.ui;
     let mut open_request: Option<String> = None;
     ui.child_window("##new_tab")
@@ -1272,6 +1288,7 @@ fn new_tab_view(cx: &mut Cx<'_>, app: &mut Application, state: &mut State, size:
             }
             {
                 // .input-bg with a 20px left padding for the magnifier, focused on open.
+                let _id = ui.push_id(tab_id as usize);
                 let min = vec2(content_x, top + cx.px(106.8));
                 let max = vec2(content_x + left_w, min.y + cx.px(29.1));
                 draw.add_rect_filled(min, max, p.input_bg, cx.px(3.0));
@@ -1287,7 +1304,8 @@ fn new_tab_view(cx: &mut Cx<'_>, app: &mut Application, state: &mut State, size:
                     ui.push_style_color(StyleColor::FrameBgHovered, Color::TRANSPARENT);
                 let _bg_active = ui.push_style_color(StyleColor::FrameBgActive, Color::TRANSPARENT);
                 let font = cx.push_font(cx.fonts.regular, FONT_SIZE_ROW);
-                if ui.is_window_appearing()
+                if focus_search
+                    || ui.is_window_appearing()
                     || ui.is_key_chord_pressed(
                         KeyChord::new(Key::F).with_mods(KeyMods::CTRL | KeyMods::ALT),
                     )
@@ -1297,7 +1315,7 @@ fn new_tab_view(cx: &mut Cx<'_>, app: &mut Application, state: &mut State, size:
                 let hint = cx.shortcut_label("Search repositories (Ctrl + Alt + F)");
                 cx.input_text(
                     "##repo_search",
-                    &mut state.filter,
+                    filter,
                     Some(&hint),
                     InputTextFlags::empty(),
                     max.x - min.x - cx.px(25.0),
@@ -1332,9 +1350,7 @@ fn new_tab_view(cx: &mut Cx<'_>, app: &mut Application, state: &mut State, size:
             for (i, recent) in app.recent_repos.iter().enumerate() {
                 let path = recent.to_string_lossy();
                 let name = app.repo_display_name(recent);
-                if !state.filter.is_empty()
-                    && !contains_ci(&path, &state.filter)
-                    && !contains_ci(&name, &state.filter)
+                if !filter.is_empty() && !contains_ci(&path, filter) && !contains_ci(&name, filter)
                 {
                     continue;
                 }
@@ -1454,11 +1470,110 @@ mod tests {
     }
 
     #[test]
-    fn the_plus_opens_a_new_tab_and_closing_it_restores_the_last_repository() {
+    fn a_new_tab_drags_past_other_tabs_and_opens_a_repository_in_its_slot() {
+        let (scratch, config, mut app) = named_tabs();
+        app.open_new_tab();
+        let first = app.active_new_tab_id().unwrap();
+        app.open_new_tab();
+        let second = app.active_new_tab_id().unwrap();
+
+        let mut frames = TestFrames::new();
+        let mut start = Vec2::ZERO;
+        let mut end = Vec2::ZERO;
+        let mut new_width = 0.0;
+        frames.draw(|cx| {
+            end = cx.cursor() + vec2(41.0 + 25.0, TABS_BAR_HEIGHT / 2.0);
+            let repo_width = ["One", "Two", "Three"]
+                .into_iter()
+                .map(|name| TabLabel::new(cx, name.to_owned(), false).width)
+                .sum::<f32>();
+            new_width = TabLabel::new(cx, "New Tab".to_owned(), true).width;
+            start = end + vec2(repo_width + new_width, 0.0);
+            draw_tabs_bar(cx, &mut app);
+        });
+        frames.move_mouse(start.into());
+        frames.draw(|cx| draw_tabs_bar(cx, &mut app));
+        frames.set_left_mouse(true);
+        frames.draw(|cx| draw_tabs_bar(cx, &mut app));
+        frames.move_mouse(end.into());
+        for _ in 0..5 {
+            frames.draw(|cx| draw_tabs_bar(cx, &mut app));
+        }
+        frames.set_left_mouse(false);
+        frames.draw(|cx| draw_tabs_bar(cx, &mut app));
+
+        assert_eq!(app.active_tab, Some(0));
+        assert_eq!(app.active_new_tab_id(), Some(second));
+        assert_eq!(app.tabs[4].id, first);
+
+        frames.move_mouse((end + vec2(new_width, 0.0)).into());
+        frames.draw(|cx| draw_tabs_bar(cx, &mut app));
+        frames.set_left_mouse(true);
+        frames.draw(|cx| draw_tabs_bar(cx, &mut app));
+        frames.move_mouse(end.into());
+        for _ in 0..2 {
+            frames.draw(|cx| draw_tabs_bar(cx, &mut app));
+        }
+        frames.set_left_mouse(false);
+        frames.draw(|cx| draw_tabs_bar(cx, &mut app));
+        assert_eq!(app.active_tab, Some(0));
+        assert_eq!(app.tab_label(0), "One");
+        assert_eq!(app.tabs[1].id, second);
+
+        app.active_tab = Some(1);
+        let repo = imgit_git::Repository::init(scratch.path().join("Opened")).unwrap();
+        app.open_repository(&repo.workdir().to_string_lossy());
+        assert_eq!(app.active_workdir(), Some(repo.workdir()));
+        assert_eq!(app.tabs[1].id, second);
+        assert_eq!(app.tabs[4].id, first);
+        assert!(app.tabs[4].repo().is_none());
+
+        app.active_tab = Some(3);
+        app.move_tab(4, 1);
+        app.save_tabs();
+        let mut restored = Application::with_config_directory(config);
+        restored.restore_tabs();
+        assert_eq!(restored.tab_label(1), "Opened");
+        assert_eq!(restored.tab_label(restored.active_tab.unwrap()), "Three");
+    }
+
+    #[test]
+    fn keyboard_shortcuts_create_and_close_a_tab_from_the_repository_search() {
+        let (_scratch, _config, mut app) = named_tabs();
+        app.open_new_tab();
+        let first = app.active_new_tab_id();
+        let mut frames = TestFrames::new();
+        let draw = |cx: &mut Cx<'_>, app: &mut Application| {
+            app.handle_shortcuts(cx);
+            draw_new_tab_view(cx, app, vec2(1180.0, 650.0));
+        };
+        for _ in 0..3 {
+            frames.draw(|cx| draw(cx, &mut app));
+        }
+        frames.type_text("One");
+        frames.draw(|cx| draw(cx, &mut app));
+        let modifier = frames.shortcut_modifier();
+        frames.set_key(modifier, true);
+        frames.set_key(Key::T, true);
+        frames.draw(|cx| draw(cx, &mut app));
+        assert_ne!(app.active_new_tab_id(), first);
+        assert_eq!(app.tabs.len(), 5);
+        frames.set_key(Key::T, false);
+        frames.draw(|cx| draw(cx, &mut app));
+        frames.set_key(Key::W, true);
+        frames.draw(|cx| draw(cx, &mut app));
+        assert_eq!(app.active_new_tab_id(), first);
+        assert_eq!(new_tab_filter(&mut app, first).unwrap(), "One");
+        assert_eq!(app.tabs.len(), 4);
+    }
+
+    #[test]
+    fn the_plus_opens_multiple_new_tabs_and_each_can_be_closed() {
         let (_scratch, _config, mut app) = named_tabs();
         let mut frames = TestFrames::new();
         let mut add = Vec2::ZERO;
         let mut close = Vec2::ZERO;
+        let mut new_width = 0.0;
         for _ in 0..2 {
             frames.draw(|cx| {
                 let origin = cx.cursor();
@@ -1474,19 +1589,29 @@ mod tests {
                     })
                     .sum::<f32>();
                 let strip_end = 41.0 + tabs_width;
-                let new_width = overhead + cx.text_size(cx.fonts.regular, TAB_FONT, "New Tab").x;
+                new_width = overhead + cx.text_size(cx.fonts.regular, TAB_FONT, "New Tab").x;
                 add = origin + vec2(strip_end + 21.5, TABS_BAR_HEIGHT / 2.0);
                 close = origin + vec2(strip_end + new_width - 13.0, TABS_BAR_HEIGHT / 2.0);
                 draw_tabs_bar(cx, &mut app);
             });
         }
         frames.click_left(add, |cx| draw_tabs_bar(cx, &mut app));
-        assert!(app.new_tab_open);
-        assert_eq!(app.active_tab, None);
-        assert_eq!(app.tabs.len(), 3);
+        assert_eq!(app.active_tab, Some(3));
+        let first = app.active_new_tab_id().unwrap();
+
+        frames.click_left(add + vec2(new_width, 0.0), |cx| draw_tabs_bar(cx, &mut app));
+        assert_eq!(app.active_tab, Some(4));
+        assert_ne!(app.active_new_tab_id(), Some(first));
+        assert_eq!(app.tabs.len(), 5);
+
+        frames.click_left(close + vec2(new_width, 0.0), |cx| {
+            draw_tabs_bar(cx, &mut app)
+        });
+        assert_eq!(app.active_new_tab_id(), Some(first));
+        assert_eq!(app.tabs.len(), 4);
 
         frames.click_left(close, |cx| draw_tabs_bar(cx, &mut app));
-        assert!(!app.new_tab_open);
+        assert!(app.active_new_tab_id().is_none());
         assert_eq!(app.tab_label(app.active_tab.unwrap()), "Three");
         assert_eq!(app.tabs.len(), 3);
     }
@@ -1554,8 +1679,8 @@ mod tests {
         assert_eq!(app.active_tab, Some(0));
 
         frames.click_left(add, |cx| draw(cx, &mut app, None));
-        assert!(app.new_tab_open);
-        assert_eq!(app.active_tab, None);
+        assert!(app.active_new_tab_id().is_some());
+        assert_eq!(app.active_tab, Some(3));
         frames.draw(|cx| draw(cx, &mut app, None));
         assert!(app.panels.tabs_bar.scroll.offset > 0.0);
     }
@@ -1611,7 +1736,7 @@ mod tests {
     #[test]
     fn tab_naming_actions_follow_the_repository_after_reordering_and_are_saved() {
         let (_scratch, config, mut app) = named_tabs();
-        let workdir = app.tabs[0].root_workdir.clone();
+        let workdir = app.tabs[0].repo().unwrap().root_workdir.clone();
         let mut frames = TestFrames::new();
 
         let rename = take_tab_action(naming_items(&app, 0), "Rename tab");
@@ -1621,7 +1746,7 @@ mod tests {
         assert_eq!(app.dialog.text_a, "One");
         answer_prompt(&mut frames, &mut app, "Review");
         assert_eq!(app.tab_label(2), "Review");
-        assert_eq!(app.tabs[2].root_workdir, workdir);
+        assert_eq!(app.tabs[2].repo().unwrap().root_workdir, workdir);
         assert_eq!(app.tab_label(0), "Two");
 
         tab_action(&mut frames, &mut app, 2, "Alias repository");
@@ -1635,7 +1760,7 @@ mod tests {
         tab_action(&mut frames, &mut app, 2, "Rename tab");
         assert_eq!(app.dialog.text_a, "Shared alias");
         answer_prompt(&mut frames, &mut app, "Shared alias");
-        assert_eq!(app.tabs[2].name, None);
+        assert_eq!(app.tabs[2].repo().unwrap().name, None);
 
         let submenu = |app: &Application, index| {
             naming_items(app, index)
@@ -1653,12 +1778,12 @@ mod tests {
         let desired = app
             .tabs
             .iter()
-            .position(|tab| tab.root_workdir == workdir)
+            .position(|tab| tab.repo().is_some_and(|repo| repo.root_workdir == workdir))
             .unwrap();
         assert_eq!(
             app.tabs
                 .iter()
-                .filter(|tab| tab.group.as_deref() == Some("Review work"))
+                .filter(|tab| tab.group() == Some("Review work"))
                 .count(),
             2
         );
@@ -1669,16 +1794,16 @@ mod tests {
         let tab = reloaded
             .tabs
             .iter()
-            .find(|tab| tab.root_workdir == workdir)
+            .find(|tab| tab.repo().is_some_and(|repo| repo.root_workdir == workdir))
             .unwrap();
-        assert_eq!(tab.group, None);
-        assert_eq!(tab.name, None);
+        assert_eq!(tab.group(), None);
+        assert_eq!(tab.repo().unwrap().name, None);
         assert_eq!(reloaded.repo_display_name(&workdir), "Shared alias");
         assert_eq!(
             reloaded
                 .tabs
                 .iter()
-                .filter(|tab| tab.group.as_deref() == Some("Review work"))
+                .filter(|tab| tab.group() == Some("Review work"))
                 .count(),
             1
         );
@@ -1707,7 +1832,7 @@ mod tests {
         assert_eq!(app.dialog.text_a, "Review");
         answer_prompt(&mut frames, &mut app, "Ready");
         assert!(app.find_tab_group("Review").is_none());
-        assert_eq!(app.tabs[0].group.as_deref(), Some("Ready"));
+        assert_eq!(app.tabs[0].group(), Some("Ready"));
         choose(&mut frames, &mut app, "Ready", "Ungroup");
         assert!(app.tab_groups.is_empty());
         assert_eq!(app.tabs.len(), 3);
@@ -1781,7 +1906,8 @@ mod tests {
         let wanted = imgit_git::Repository::init(scratch.path().join("Target")).unwrap();
         let other = imgit_git::Repository::init(scratch.path().join("Other")).unwrap();
         app.recent_repos = vec![other.workdir().to_owned(), wanted.workdir().to_owned()];
-        app.new_tab_open = true;
+        app.open_new_tab();
+        let picker = app.active_new_tab_id();
 
         let mut frames = TestFrames::new();
         let size = vec2(1180.0, 650.0);
@@ -1797,7 +1923,9 @@ mod tests {
         frames.draw(|cx| draw_new_tab_view(cx, &mut app, size));
         frames.click_left(first_link, |cx| draw_new_tab_view(cx, &mut app, size));
         assert_eq!(app.active_workdir(), Some(wanted.workdir()));
-        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.tabs.len(), 2);
+        assert!(app.tabs[0].repo().is_none());
+        assert_eq!(Some(app.tabs[1].id), picker);
     }
 
     #[test]

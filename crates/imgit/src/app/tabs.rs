@@ -29,13 +29,42 @@ pub struct TabGroup {
     pub collapsed: bool,
 }
 
-/// One repository tab.
+/// One tab, with an identity shared by its repository picker and the repository opened in it.
+pub struct Tab {
+    pub id: u64,
+    pub content: TabContent,
+}
+
+pub enum TabContent {
+    New { filter: String },
+    Repository(RepoTab),
+}
+
+impl Tab {
+    pub fn repo(&self) -> Option<&RepoTab> {
+        match &self.content {
+            TabContent::Repository(repo) => Some(repo),
+            TabContent::New { .. } => None,
+        }
+    }
+
+    fn repo_mut(&mut self) -> Option<&mut RepoTab> {
+        match &mut self.content {
+            TabContent::Repository(repo) => Some(repo),
+            TabContent::New { .. } => None,
+        }
+    }
+
+    pub fn group(&self) -> Option<&str> {
+        self.repo()?.group.as_deref()
+    }
+}
+
+/// One repository tab's data.
 ///
 /// `state` is `None` only while the tab's panels draw (see [`Application::with_tab`]); the other fields are
 /// cached from it, so the tabs bar and the menus can use a tab whose state is out.
-pub struct Tab {
-    /// Names the tab through reorders and closes (a `with_tab` finds it again by it).
-    pub id: u64,
+pub struct RepoTab {
     /// The repository shown (a submodule while one is open in the tab). Its `parent` chain leads to the
     /// repository the tab was opened on.
     pub state: Option<Box<RepoState>>,
@@ -55,13 +84,12 @@ pub struct Tab {
     pub submodule: bool,
 }
 
-impl Tab {
-    pub(crate) fn new(id: u64, state: Box<RepoState>) -> Self {
+impl RepoTab {
+    fn new(state: Box<RepoState>) -> Self {
         let root = state.root();
         let root_workdir = root.repo.workdir().to_path_buf();
         let root_common_dir = root.repo.common_dir();
         let mut tab = Self {
-            id,
             workdir: PathBuf::new(),
             repo_name: String::new(),
             root_workdir,
@@ -76,7 +104,7 @@ impl Tab {
     }
 
     /// Puts `state` in the tab and caches what the tabs bar needs of it.
-    pub(crate) fn attach(&mut self, state: Box<RepoState>) {
+    fn attach(&mut self, state: Box<RepoState>) {
         self.workdir = state.repo.workdir().to_path_buf();
         self.repo_name = state.repo.name().to_owned();
         self.submodule = state.parent.is_some();
@@ -103,28 +131,26 @@ impl Application {
     /// [`Self::with_tab`]).
     #[must_use]
     pub fn active(&self) -> Option<&RepoState> {
-        self.tabs.get(self.active_tab?)?.state.as_deref()
+        self.tabs.get(self.active_tab?)?.repo()?.state.as_deref()
     }
 
     /// [`Self::active`], mutable.
     pub fn active_mut(&mut self) -> Option<&mut RepoState> {
         let index = self.active_tab?;
-        self.tabs.get_mut(index)?.state.as_deref_mut()
+        self.tabs.get_mut(index)?.repo_mut()?.state.as_deref_mut()
     }
 
     /// The working directory of the repository shown in the active tab: available **while its state is out**
     /// too (the tab caches it); `None` on the New Tab page.
     #[must_use]
     pub fn active_workdir(&self) -> Option<&Path> {
-        self.tabs
-            .get(self.active_tab?)
-            .map(|tab| tab.workdir.as_path())
+        Some(self.tabs.get(self.active_tab?)?.repo()?.workdir.as_path())
     }
 
     /// Every repository state: each tab's, and the repositories an open submodule waits in front of. A tab whose
     /// state is out is skipped.
     pub fn repo_states(&self) -> impl Iterator<Item = &RepoState> {
-        self.tabs.iter().flat_map(|tab| {
+        self.tabs.iter().filter_map(Tab::repo).flat_map(|tab| {
             std::iter::successors(tab.state.as_deref(), |state| state.parent.as_deref())
         })
     }
@@ -137,7 +163,7 @@ impl Application {
                 visit(parent, f);
             }
         }
-        for tab in &mut self.tabs {
+        for tab in self.tabs.iter_mut().filter_map(Tab::repo_mut) {
             if let Some(state) = tab.state.as_deref_mut() {
                 visit(state, &mut f);
             }
@@ -162,9 +188,11 @@ impl Application {
 
     fn find_slot(&self, workdir: &Path) -> Option<Slot> {
         self.tabs.iter().enumerate().find_map(|(tab, entry)| {
-            std::iter::successors(entry.state.as_deref(), |state| state.parent.as_deref())
-                .position(|state| state.repo.workdir() == workdir)
-                .map(|depth| Slot { tab, depth })
+            std::iter::successors(entry.repo()?.state.as_deref(), |state| {
+                state.parent.as_deref()
+            })
+            .position(|state| state.repo.workdir() == workdir)
+            .map(|depth| Slot { tab, depth })
         })
     }
 
@@ -172,7 +200,9 @@ impl Application {
     /// open submodule).
     #[must_use]
     pub fn tab_index_of(&self, workdir: &Path) -> Option<usize> {
-        self.tabs.iter().position(|tab| tab.workdir == workdir)
+        self.tabs
+            .iter()
+            .position(|tab| tab.repo().is_some_and(|repo| repo.workdir == workdir))
     }
 
     // Detaching states
@@ -188,7 +218,7 @@ impl Application {
     /// });
     /// ```
     ///
-    /// While `f` runs, `app.tabs[index].state` is `None`: do not look the same repository up through the
+    /// While `f` runs, the tab's repository state is `None`: do not look the same repository up through the
     /// application (`active()`, `with_repo()`...) in `f`; use `state`.
     pub fn with_tab<R>(
         &mut self,
@@ -197,7 +227,7 @@ impl Application {
     ) -> Option<R> {
         let tab = self.tabs.get_mut(index)?;
         let id = tab.id;
-        let mut state = tab.state.take()?;
+        let mut state = tab.repo_mut()?.state.take()?;
         let result = f(self, &mut state);
         self.put_back(id, state);
         Some(result)
@@ -224,13 +254,14 @@ impl Application {
         // Behind an open submodule: cut the chain at that state and join it again afterwards.
         let tab = &mut self.tabs[slot.tab];
         let id = tab.id;
-        let mut child = tab.state.as_deref_mut()?;
+        let mut child = tab.repo_mut()?.state.as_deref_mut()?;
         for _ in 1..slot.depth {
             child = child.parent.as_deref_mut()?;
         }
         let mut state = child.parent.take()?;
         let result = f(self, &mut state);
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)
+            && let Some(tab) = tab.repo_mut()
             && let Some(mut child) = tab.state.as_deref_mut()
         {
             for _ in 1..slot.depth {
@@ -266,7 +297,9 @@ impl Application {
                     .push(std::mem::replace(&mut state, parent));
             }
         }
-        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)
+            && let Some(tab) = tab.repo_mut()
+        {
             tab.attach(state);
         }
     }
@@ -343,11 +376,46 @@ impl Application {
 
     // Opening and closing
 
+    fn new_tab_id(&mut self) -> u64 {
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        id
+    }
+
+    fn push_new_tab(&mut self, filter: String) {
+        let id = self.new_tab_id();
+        self.tabs.push(Tab {
+            id,
+            content: TabContent::New { filter },
+        });
+    }
+
+    /// Appends a repository picker and selects it.
+    pub fn open_new_tab(&mut self) {
+        if self.active_tab.is_none() {
+            // Give the default page its own slot before adding another picker.
+            let filter = std::mem::take(&mut self.default_new_tab_filter);
+            self.push_new_tab(filter);
+        }
+        self.push_new_tab(String::new());
+        self.active_tab = Some(self.tabs.len() - 1);
+        self.repo_management_open = false;
+        self.preferences_open = false;
+    }
+
+    pub(crate) fn active_new_tab_id(&self) -> Option<u64> {
+        let tab = self.tabs.get(self.active_tab?)?;
+        matches!(tab.content, TabContent::New { .. }).then_some(tab.id)
+    }
+
     /// Opens the repository at `path` in a tab (or shows its tab when it is open already): a toast when it
     /// cannot be opened.
     pub fn open_repository(&mut self, path: &str) {
+        self.open_repository_in_tab(path, self.active_new_tab_id());
+    }
+
+    pub(crate) fn open_repository_in_tab(&mut self, path: &str, picker: Option<u64>) {
         self.repo_management_open = false;
-        self.new_tab_open = false;
         let path = path.trim();
         if path.is_empty() {
             return;
@@ -365,11 +433,10 @@ impl Application {
         };
         let workdir = repo.workdir().to_path_buf();
         // A tab showing one of its submodules still holds the repository.
-        if let Some(index) = self
-            .tabs
-            .iter()
-            .position(|tab| tab.workdir == workdir || tab.root_workdir == workdir)
-        {
+        if let Some(index) = self.tabs.iter().position(|tab| {
+            tab.repo()
+                .is_some_and(|repo| repo.workdir == workdir || repo.root_workdir == workdir)
+        }) {
             self.active_tab = Some(index);
             return;
         }
@@ -385,10 +452,20 @@ impl Application {
             }
             None => self.new_repo_state(repo),
         };
-        let id = self.next_tab_id;
-        self.next_tab_id += 1;
-        self.tabs.push(Tab::new(id, state));
-        let index = self.tabs.len() - 1;
+        let content = TabContent::Repository(RepoTab::new(state));
+        let slot = picker.and_then(|id| {
+            self.tabs
+                .iter()
+                .position(|tab| tab.id == id && matches!(tab.content, TabContent::New { .. }))
+        });
+        let index = if let Some(index) = slot {
+            self.tabs[index].content = content;
+            index
+        } else {
+            let id = self.new_tab_id();
+            self.tabs.push(Tab { id, content });
+            self.tabs.len() - 1
+        };
         self.active_tab = Some(index);
         self.group_worktree_tab(index);
 
@@ -416,10 +493,9 @@ impl Application {
     /// After a clone: when the repository in the active tab has submodules, asks whether to initialize them
     /// recursively.
     pub fn offer_recursive_submodule_init(&mut self) {
-        let Some(tab) = self.active_tab.and_then(|index| self.tabs.get(index)) else {
+        let Some(workdir) = self.active_workdir().map(Path::to_path_buf) else {
             return;
         };
-        let workdir = tab.workdir.clone();
         if !workdir.join(".gitmodules").exists() {
             return;
         }
@@ -522,15 +598,18 @@ impl Application {
         let Some(tab) = self.tabs.get(index) else {
             return;
         };
-        self.closed_tabs.push(tab.root_workdir.clone());
-        // A dialog opened for this repository (its on_confirm may hold the tab) goes with it.
-        if self.dialog.is_open() && self.dialog.workdir.as_deref() == Some(tab.workdir.as_path()) {
-            self.dialog.close();
+        if let Some(repo) = tab.repo() {
+            self.closed_tabs.push(repo.root_workdir.clone());
+            // A dialog opened for this repository (its on_confirm may hold the tab) goes with it.
+            if self.dialog.is_open()
+                && self.dialog.workdir.as_deref() == Some(repo.workdir.as_path())
+            {
+                self.dialog.close();
+            }
         }
         self.tabs.remove(index);
         self.drop_empty_tab_groups();
-        // New Tab (None) stays where it is; a repository tab right of the closed one keeps showing the same
-        // repository.
+        // A selected tab right of the closed one keeps its selection.
         let Some(active) = self.active_tab else {
             return;
         };
@@ -541,7 +620,7 @@ impl Application {
         }
     }
 
-    /// Moves the repository tab `from` to `to` (a drag along the tabs bar), keeping the active tab active.
+    /// Moves the tab `from` to `to` (a drag along the tabs bar), keeping the active tab active.
     pub fn move_tab(&mut self, from: usize, to: usize) {
         let count = self.tabs.len();
         if from == to || from >= count || to >= count {
@@ -568,7 +647,13 @@ impl Application {
     /// File > Reopen Closed Tab.
     pub fn reopen_closed_tab(&mut self) {
         if let Some(path) = self.closed_tabs.pop() {
-            self.open_repository(&path.to_string_lossy());
+            self.open_repository_in_tab(&path.to_string_lossy(), None);
+        }
+    }
+
+    pub fn close_active_tab(&mut self) {
+        if let Some(index) = self.active_tab {
+            self.close_tab(index);
         }
     }
 
@@ -578,8 +663,11 @@ impl Application {
         if count == 0 {
             return;
         }
-        let from = self.active_tab.unwrap_or(0) as isize;
-        self.active_tab = Some((from + direction).rem_euclid(count) as usize);
+        let next = self.active_tab.map_or_else(
+            || if direction < 0 { count - 1 } else { 0 },
+            |index| (index as isize + direction).rem_euclid(count),
+        );
+        self.active_tab = Some(next as usize);
     }
 
     // Tab groups
@@ -597,17 +685,18 @@ impl Application {
         let tabs = &self.tabs;
         self.tab_groups.retain(|group| {
             tabs.iter()
-                .any(|tab| tab.group.as_deref() == Some(group.name.as_str()))
+                .any(|tab| tab.group() == Some(group.name.as_str()))
         });
     }
 
     /// Moves the tab into `group` (created with the next colour when new) beside the group's other tabs; `None`
     /// takes it out of its group. A group left without tabs goes.
     pub fn set_tab_group(&mut self, index: usize, group: Option<&str>) {
-        if index >= self.tabs.len() {
+        let Some(tab) = self.tabs.get_mut(index).and_then(Tab::repo_mut) else {
             return;
-        }
+        };
         let group = group.filter(|name| !name.is_empty());
+        tab.group = group.map(str::to_owned);
         if let Some(name) = group
             && self.find_tab_group(name).is_none()
         {
@@ -625,14 +714,13 @@ impl Application {
                 collapsed: false,
             });
         }
-        self.tabs[index].group = group.map(str::to_owned);
         if let Some(name) = group {
             // Beside the group's last other tab, so the group stays one run.
             let last = self
                 .tabs
                 .iter()
                 .enumerate()
-                .filter(|(i, tab)| *i != index && tab.group.as_deref() == Some(name))
+                .filter(|(i, tab)| *i != index && tab.group() == Some(name))
                 .map(|(i, _)| i)
                 .next_back();
             if let Some(last) = last {
@@ -654,7 +742,7 @@ impl Application {
             return;
         };
         group.name = to.to_owned();
-        for tab in &mut self.tabs {
+        for tab in self.tabs.iter_mut().filter_map(Tab::repo_mut) {
             if tab.group.as_deref() == Some(from) {
                 tab.group = Some(to.to_owned());
             }
@@ -666,7 +754,7 @@ impl Application {
 
     /// Takes every tab out of the group and drops it.
     pub fn ungroup_tabs(&mut self, name: &str) {
-        for tab in &mut self.tabs {
+        for tab in self.tabs.iter_mut().filter_map(Tab::repo_mut) {
             if tab.group.as_deref() == Some(name) {
                 tab.group = None;
             }
@@ -680,7 +768,7 @@ impl Application {
     /// Closes every tab of the group.
     pub fn close_tab_group(&mut self, name: &str) {
         for index in (0..self.tabs.len()).rev() {
-            if self.tabs[index].group.as_deref() == Some(name) {
+            if self.tabs[index].group() == Some(name) {
                 self.close_tab(index);
             }
         }
@@ -688,7 +776,7 @@ impl Application {
 
     /// The tab's own name instead of its repository's; empty: back to the repository's.
     pub fn rename_tab(&mut self, index: usize, name: &str) {
-        let Some(tab) = self.tabs.get_mut(index) else {
+        let Some(tab) = self.tabs.get_mut(index).and_then(Tab::repo_mut) else {
             return;
         };
         let name = name.trim();
@@ -698,11 +786,12 @@ impl Application {
         }
     }
 
-    /// What a repository tab is called: its own name, else its repository's alias or folder name (in a
-    /// submodule, the submodule's).
+    /// The tab's label. Repository tabs use their own name, alias or folder name.
     #[must_use]
     pub fn tab_label(&self, index: usize) -> String {
-        let tab = &self.tabs[index];
+        let Some(tab) = self.tabs[index].repo() else {
+            return "New Tab".to_owned();
+        };
         if tab.submodule {
             return tab.repo_name.clone(); // a submodule open in the tab
         }
@@ -721,13 +810,19 @@ impl Application {
         {
             return;
         }
-        let workdir = self.tabs[index].workdir.clone();
-        let common = self.tabs[index].root_common_dir.clone();
+        let Some(tab) = self.tabs[index].repo() else {
+            return;
+        };
+        let workdir = tab.workdir.clone();
+        let common = tab.root_common_dir.clone();
         for i in 0..self.tabs.len() {
-            if i == index || self.tabs[i].root_common_dir != common {
+            let Some(other) = self.tabs[i].repo() else {
+                continue;
+            };
+            if i == index || other.root_common_dir != common {
                 continue;
             }
-            let mut group = self.tabs[i].group.clone().unwrap_or_default();
+            let mut group = other.group.clone().unwrap_or_default();
             if group.is_empty() {
                 // <main>/.git -> <main>
                 group = Path::new(&common)
@@ -736,7 +831,7 @@ impl Application {
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 if group.is_empty() {
-                    group.clone_from(&self.tabs[i].repo_name);
+                    group.clone_from(&other.repo_name);
                 }
                 self.set_tab_group(i, Some(&group));
             }
@@ -812,7 +907,7 @@ impl Application {
     /// Saves the refs the tabs hid or showed since the last time.
     pub(crate) fn sync_hidden_refs(&mut self) {
         let mut changed = false;
-        for state in self.tabs.iter().flat_map(|tab| {
+        for state in self.tabs.iter().filter_map(Tab::repo).flat_map(|tab| {
             std::iter::successors(tab.state.as_deref(), |state| state.parent.as_deref())
         }) {
             let key = alias_key(&state.repo.workdir().to_string_lossy());
@@ -840,18 +935,25 @@ impl Application {
 
     /// The open tabs, as `tabs.txt` has them.
     fn tabs_file(&self) -> TabsFile {
+        let mut active = -1;
+        let mut tabs = Vec::new();
+        for (index, tab) in self.tabs.iter().enumerate() {
+            let Some(repo) = tab.repo() else {
+                continue;
+            };
+            if self.active_tab == Some(index) {
+                active = tabs.len() as i32;
+            }
+            tabs.push(TabEntry {
+                path: repo.root_workdir.to_string_lossy().into_owned(),
+                name: repo.name.clone(),
+                group: repo.group.clone(),
+            });
+        }
         TabsFile {
             groups: self.tab_groups.clone(),
-            tabs: self
-                .tabs
-                .iter()
-                .map(|tab| TabEntry {
-                    path: tab.root_workdir.to_string_lossy().into_owned(),
-                    name: tab.name.clone(),
-                    group: tab.group.clone(),
-                })
-                .collect(),
-            active: Some(self.active_tab.map_or(-1, |index| index as i32)),
+            tabs,
+            active: Some(active),
         }
     }
 
@@ -877,13 +979,13 @@ impl Application {
                 continue;
             }
             let before = self.tabs.len();
-            self.open_repository(&entry.path);
+            self.open_repository_in_tab(&entry.path, None);
             if self.tabs.len() == before {
                 opened_as.push(None);
                 continue;
             }
             opened_as.push(Some(before));
-            if let Some(opened) = self.tabs.last_mut() {
+            if let Some(opened) = self.tabs.last_mut().and_then(Tab::repo_mut) {
                 opened.name = entry.name;
                 opened.group = entry.group;
             }
@@ -952,7 +1054,7 @@ mod tests {
     }
 
     fn groups(app: &Application) -> Vec<Option<&str>> {
-        app.tabs.iter().map(|tab| tab.group.as_deref()).collect()
+        app.tabs.iter().map(|tab| tab.group()).collect()
     }
 
     #[test]
@@ -961,7 +1063,7 @@ mod tests {
         f.app.settings.remember_tabs = true;
         f.app.settings.initial_commits = 500;
         f.app.active_tab = Some(1);
-        let key = alias_key(&f.app.tabs[0].root_workdir.to_string_lossy());
+        let key = alias_key(&f.app.tabs[0].repo().unwrap().root_workdir.to_string_lossy());
         f.app
             .hidden_refs
             .insert(key, ["refs/heads/hidden".to_owned()].into_iter().collect());
@@ -973,7 +1075,7 @@ mod tests {
         assert!(f.app.startup_repositories.is_empty());
         assert_eq!(labels(&f.app), ["a", "b"]);
         assert_eq!(f.app.active_tab, Some(1));
-        let state = f.app.tabs[0].state.as_ref().unwrap();
+        let state = f.app.tabs[0].repo().unwrap().state.as_ref().unwrap();
         assert_eq!(state.commit_limit, 500);
         assert!(state.hidden_refs.contains("refs/heads/hidden"));
     }
@@ -981,7 +1083,7 @@ mod tests {
     #[test]
     fn startup_preload_supports_explicit_and_recent_repositories() {
         let mut f = fixture(&["a", "b"]);
-        let explicit = f.app.tabs[0].root_workdir.clone();
+        let explicit = f.app.tabs[0].repo().unwrap().root_workdir.clone();
         f.app.tabs.clear();
         f.app.prepare_startup_repositories(Some(&explicit));
         f.app.open_repository(&explicit.to_string_lossy());
@@ -998,8 +1100,8 @@ mod tests {
     #[test]
     fn startup_queue_continues_after_a_non_repository() {
         let mut f = fixture(&["a", "b"]);
-        let first = f.app.tabs[0].root_workdir.clone();
-        let second = f.app.tabs[1].root_workdir.clone();
+        let first = f.app.tabs[0].repo().unwrap().root_workdir.clone();
+        let second = f.app.tabs[1].repo().unwrap().root_workdir.clone();
         let invalid = first.parent().unwrap().join("not-a-repo");
         fs::create_dir(&invalid).unwrap();
         f.app.settings.remember_tabs = true;
@@ -1036,7 +1138,12 @@ mod tests {
         let mut f = fixture(&["a", "b"]);
         assert_eq!(labels(&f.app), ["a", "b"]);
         assert_eq!(f.app.active_tab, Some(1));
-        let path = f.app.tabs[0].root_workdir.to_string_lossy().into_owned();
+        let path = f.app.tabs[0]
+            .repo()
+            .unwrap()
+            .root_workdir
+            .to_string_lossy()
+            .into_owned();
         f.app.open_repository(&path);
         assert_eq!(f.app.tabs.len(), 2);
         assert_eq!(f.app.active_tab, Some(0));
@@ -1141,7 +1248,7 @@ mod tests {
     #[test]
     fn tabs_are_named_by_name_alias_or_folder() {
         let mut f = fixture(&["a"]);
-        let workdir = f.app.tabs[0].workdir.clone();
+        let workdir = f.app.tabs[0].repo().unwrap().workdir.clone();
         assert_eq!(f.app.tab_label(0), "a");
         f.app.set_repo_alias(&workdir, "  Alias ");
         assert_eq!(f.app.tab_label(0), "Alias");
@@ -1170,7 +1277,7 @@ mod tests {
             app.find_tab_group_mut("Work").unwrap().collapsed = true;
             app.rename_tab(2, "Third");
             app.active_tab = Some(1);
-            app.set_repo_alias(&app.tabs[0].workdir.clone(), "First");
+            app.set_repo_alias(&app.tabs[0].repo().unwrap().workdir.clone(), "First");
             app.save_state();
             (labels(&app), groups(&app).len())
         };
@@ -1259,10 +1366,10 @@ mod tests {
     #[test]
     fn the_state_of_a_tab_is_out_while_it_is_lent() {
         let mut f = fixture(&["a", "b"]);
-        let workdir_b = f.app.tabs[1].workdir.clone();
-        let workdir_a = f.app.tabs[0].workdir.clone();
+        let workdir_b = f.app.tabs[1].repo().unwrap().workdir.clone();
+        let workdir_a = f.app.tabs[0].repo().unwrap().workdir.clone();
         let seen = f.app.with_tab(1, |app, state| {
-            assert!(app.tabs[1].state.is_none());
+            assert!(app.tabs[1].repo().unwrap().state.is_none());
             assert!(app.active().is_none());
             assert!(app.find_repo_state(&workdir_b).is_none());
             assert!(app.find_repo_state(&workdir_a).is_some());
@@ -1277,7 +1384,12 @@ mod tests {
             state.repo.workdir().to_path_buf()
         });
         assert_eq!(seen, Some(workdir_b.clone()));
-        assert!(f.app.tabs.iter().all(|tab| tab.state.is_some()));
+        assert!(
+            f.app
+                .tabs
+                .iter()
+                .all(|tab| tab.repo().unwrap().state.is_some())
+        );
         assert!(f.app.with_tab(7, |_, _| ()).is_none());
     }
 
@@ -1290,17 +1402,27 @@ mod tests {
         });
         assert_eq!(moved.as_deref(), Some("a"));
         assert_eq!(labels(&f.app), ["b", "c", "a"]);
-        assert!(f.app.tabs.iter().all(|tab| tab.state.is_some()));
+        assert!(
+            f.app
+                .tabs
+                .iter()
+                .all(|tab| tab.repo().unwrap().state.is_some())
+        );
         f.app.with_tab(2, |app, _| app.close_tab(2));
         assert_eq!(labels(&f.app), ["b", "c"]);
-        assert!(f.app.tabs.iter().all(|tab| tab.state.is_some()));
+        assert!(
+            f.app
+                .tabs
+                .iter()
+                .all(|tab| tab.repo().unwrap().state.is_some())
+        );
     }
 
     #[test]
     fn a_dialog_for_a_closed_tab_goes_with_it() {
         let mut f = fixture(&["a", "b"]);
         f.app.dialog.open(DialogKind::Confirm);
-        f.app.dialog.workdir = Some(f.app.tabs[1].workdir.clone());
+        f.app.dialog.workdir = Some(f.app.tabs[1].repo().unwrap().workdir.clone());
         f.app.close_tab(0);
         assert!(f.app.dialog.is_open());
         f.app.close_tab(0);
@@ -1353,9 +1475,9 @@ mod tests {
         })
         .unwrap();
         assert_eq!(app.tabs[1].id, tab_id);
-        assert_eq!(app.tabs[1].root_workdir, parent_dir);
+        assert_eq!(app.tabs[1].repo().unwrap().root_workdir, parent_dir);
         assert_eq!(app.active_workdir(), Some(middle_dir.as_path()));
-        assert!(app.tabs[1].submodule);
+        assert!(app.tabs[1].repo().unwrap().submodule);
 
         app.with_active(|app, state| app.open_submodule(state, "nested"))
             .unwrap();
@@ -1415,7 +1537,7 @@ mod tests {
         app.with_active(|app, state| app.close_submodule(state))
             .unwrap();
         assert_eq!(app.active_workdir(), Some(parent_dir.as_path()));
-        assert!(!app.tabs[0].submodule);
+        assert!(!app.tabs[0].repo().unwrap().submodule);
         assert_eq!(app.closed_submodules.len(), 2);
         assert!(app.find_repo_state(&leaf_dir).is_none());
         assert!(app.find_repo_state(&middle_dir).is_none());
@@ -1443,7 +1565,10 @@ mod tests {
         assert_eq!(labels(&app), ["project", "first-worktree", "unrelated"]);
         assert_eq!(groups(&app), [Some("project"), Some("project"), None]);
         assert_eq!(app.tab_label(app.active_tab.unwrap()), "first-worktree");
-        assert_eq!(app.tabs[0].root_common_dir, app.tabs[1].root_common_dir);
+        assert_eq!(
+            app.tabs[0].repo().unwrap().root_common_dir,
+            app.tabs[1].repo().unwrap().root_common_dir
+        );
 
         app.rename_tab_group("project", "Team");
         app.open_repository(&second.to_string_lossy());
@@ -1579,7 +1704,7 @@ mod tests {
         assert_eq!(f.app.active_tab, Some(2));
         f.app.active_tab = None;
         f.app.select_adjacent_tab(1);
-        assert_eq!(f.app.active_tab, Some(1));
+        assert_eq!(f.app.active_tab, Some(0));
     }
 
     #[test]
@@ -1593,7 +1718,7 @@ mod tests {
         f.app.sync_hidden_refs();
         let saved = fs::read_to_string(f.app.config_path("hidden_refs.txt")).unwrap();
         assert!(saved.ends_with("\trefs/heads/x\n"), "{saved}");
-        let workdir = f.app.tabs[0].root_workdir.clone();
+        let workdir = f.app.tabs[0].repo().unwrap().root_workdir.clone();
         f.app.close_tab(0);
         f.app.open_repository(&workdir.to_string_lossy());
         assert!(f.app.active().unwrap().hidden_refs.contains("refs/heads/x"));
