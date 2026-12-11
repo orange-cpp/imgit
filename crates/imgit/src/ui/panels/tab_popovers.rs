@@ -141,7 +141,7 @@ fn with_tab_popover<R>(
     let _spacing = ui.push_style_var(StyleVar::ItemSpacing([0.0, 0.0]));
     let _background = ui.push_style_color(StyleColor::PopupBg, Color::TRANSPARENT);
     let popup = ui.begin_popup_with_flags(id, WindowFlags::NO_MOVE | WindowFlags::NO_SCROLLBAR)?;
-    if ui.is_key_pressed(Key::Escape) {
+    if ui.is_window_focused() && ui.is_key_pressed(Key::Escape) {
         ui.close_current_popup();
     }
     let origin: Vec2 = ui.window_pos().into();
@@ -540,10 +540,10 @@ fn tabs_list(cx: &mut Cx<'_>, app: &mut Application, state: &mut State, anchor_r
                 );
             }
             if let Some(tab) = outcome.activate {
-                if let Some(index) = tab {
-                    app.active_tab = Some(index);
-                } else if app.active_tab.is_some() {
+                if tab.is_none() && app.active_tab.is_some() {
                     app.open_new_tab();
+                } else {
+                    app.show_tab(tab);
                 }
                 ui.close_current_popup();
             }
@@ -839,12 +839,27 @@ fn notifications(
             o + vec2(cx.px(tri_x + 4.0), cx.px(28.8)),
             filter_color,
         );
+        const ACTIONS: &str = "##notification_actions";
+        let more = o + vec2(cx.px(417.0), cx.px(25.6));
+        cx.set_cursor(more - Vec2::splat(cx.px(14.0)));
+        if ui.invisible_button("##more_notifications", Vec2::splat(cx.px(28.0))) {
+            state.filter_open = false;
+            cx.open_popover(ACTIONS);
+        }
+        let more_hovered = ui.is_item_hovered();
+        if more_hovered {
+            ui.set_mouse_cursor(Some(MouseCursor::Hand));
+        }
         cx.draw_fa_icon(
             draw,
             "far:ellipsis-v",
-            o + vec2(cx.px(417.0), cx.px(25.6)),
+            more,
             cx.px(16.0),
-            TEXT.of(p),
+            if more_hovered || ui.is_popup_open(ACTIONS) {
+                Ink(1.0).of(p)
+            } else {
+                TEXT.of(p)
+            },
         );
         draw.add_rect_filled(
             o + vec2(0.0, cx.px(51.1)),
@@ -927,7 +942,10 @@ fn notifications(
         let list_max = o + vec2(cx.px(450.0), cx.px(height));
         let over_menu =
             state.filter_open && ui.is_mouse_hovering_rect(menu_min.into(), menu_max.into());
-        if !over_menu && ui.is_mouse_hovering_rect(list_min.into(), list_max.into()) {
+        if !over_menu
+            && !ui.is_popup_open(ACTIONS)
+            && ui.is_mouse_hovering_rect(list_min.into(), list_max.into())
+        {
             state.notifications_scroll = scrolled_by_wheel(
                 state.notifications_scroll,
                 ui.io().mouse_wheel(),
@@ -1099,6 +1117,23 @@ fn notifications(
             state.filter_open = false;
         }
         draw.channels_merge();
+        let actions_pos = o + vec2(cx.px(432.0 - 184.0), cx.px(40.0));
+        cx.popover(ACTIONS, actions_pos, 184.0, |cx| {
+            cx.popover_padding(5.0);
+            if app.toasts.history().is_empty() {
+                cx.popover_note("No notifications");
+            } else {
+                if app.toasts.unread() > 0 && cx.popover_menu_item("Mark all as read") {
+                    app.toasts.mark_all_read();
+                    cx.close_popover();
+                }
+                if cx.popover_menu_item("Clear all notifications") {
+                    app.toasts.clear_history();
+                    cx.close_popover();
+                }
+            }
+            cx.popover_padding(5.0);
+        });
         remove
     });
     match removed {
@@ -1166,6 +1201,37 @@ mod tests {
         assert_eq!(app.toasts.history().len(), 1);
         assert_eq!(app.toasts.history()[0].title, "Older");
         assert_eq!(app.toasts.unread(), 1);
+    }
+
+    #[test]
+    fn notification_overflow_marks_and_clears_the_whole_history() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut app = Application::with_config_directory(scratch.path().join("config"));
+        app.toasts.push(ToastKind::Info, "Changes committed");
+        app.toasts.push(ToastKind::Success, "Pushed successfully");
+        let mut frames = TestFrames::new();
+        let anchor = vec2(800.0, 45.0);
+        let origin = anchor + vec2(-450.0, 5.0);
+        let more = origin + vec2(417.0, 25.6);
+        let first_action = origin + vec2(330.0, 60.0);
+        let render =
+            |cx: &mut Cx<'_>, app: &mut Application| draw_notifications_popover(cx, app, anchor);
+        frames.draw(|cx| {
+            cx.open_popover("##notifications");
+            render(cx, &mut app);
+        });
+        frames.click_left(more, |cx| render(cx, &mut app));
+        assert_eq!(app.toasts.unread(), 2);
+        frames.click_left(first_action, |cx| render(cx, &mut app));
+        assert_eq!(app.toasts.unread(), 0);
+        assert_eq!(app.toasts.history().len(), 2);
+
+        app.toasts.push(ToastKind::Info, "Fetched");
+        app.panels.tab_popovers.filter = Filter::Unread;
+        frames.click_left(more, |cx| render(cx, &mut app));
+        frames.click_left(first_action + vec2(0.0, 29.0), |cx| render(cx, &mut app));
+        assert!(app.toasts.history().is_empty());
+        assert!(app.panels.tab_popovers.notifications_were_open);
     }
 
     #[test]

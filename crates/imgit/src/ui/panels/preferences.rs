@@ -93,7 +93,7 @@ const GLOBAL_PAGES: [PageEntry; 10] = [
     },
 ];
 
-const REPO_PAGES: [PageEntry; 5] = [
+const REPO_PAGES: [PageEntry; 6] = [
     PageEntry {
         name: "Gitflow",
         icon: "fas:exchange",
@@ -118,6 +118,11 @@ const REPO_PAGES: [PageEntry; 5] = [
         name: "Sparse Checkout",
         icon: "fas:folder-tree",
         draw: repo_pages::sparse_checkout_page,
+    },
+    PageEntry {
+        name: "Conflict Prevention",
+        icon: "far:code-branch",
+        draw: repo_pages::conflict_prevention_page,
     },
 ];
 

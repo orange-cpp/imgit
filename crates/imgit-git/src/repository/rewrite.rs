@@ -6,7 +6,7 @@ use super::{
     ConflictSides, Error, Outcome, Repository, Result, conflict_checkout, force_checkout,
     git_available, lossy, parse_oid, safe_checkout, sha_of, short_sha,
 };
-use crate::types::{RebaseAction, RebaseStep, ResetMode, Sha};
+use crate::types::{MergePreview, RebaseAction, RebaseStep, ResetMode, Sha};
 
 impl Repository {
     /// Moves HEAD's branch to `sha`: `Soft` keeps the index and the working directory, `Mixed` resets the
@@ -88,6 +88,37 @@ impl Repository {
     pub fn merge_base(&self, a: &str, b: &str) -> Option<Sha> {
         let base = self.repo.merge_base(parse_oid(a).ok()?, parse_oid(b).ok()?);
         base.ok().map(sha_of)
+    }
+
+    /// Paths that would conflict when merging two committed tips, using a temporary in-memory index.
+    pub fn preview_merge(&self, head: &str, target: &str) -> Result<MergePreview> {
+        let head = self.lookup_commit(head)?;
+        let target = self.lookup_commit(target)?;
+        let base = self.repo.merge_base(head.id(), target.id())?;
+        if base == target.id() {
+            return Ok(MergePreview::UpToDate);
+        }
+        if base == head.id() {
+            return Ok(MergePreview::Clean);
+        }
+        let index = self.repo.merge_commits(&head, &target, None)?;
+        let mut paths = Vec::new();
+        for conflict in index.conflicts()? {
+            let conflict = conflict?;
+            for entry in [conflict.our, conflict.their, conflict.ancestor]
+                .into_iter()
+                .flatten()
+            {
+                paths.push(lossy(&entry.path));
+            }
+        }
+        paths.sort();
+        paths.dedup();
+        Ok(if paths.is_empty() {
+            MergePreview::Clean
+        } else {
+            MergePreview::Conflicts(paths)
+        })
     }
 
     /// Merges a branch (a local one, else a remote-tracking one of that name) into HEAD: a fast-forward when
@@ -406,6 +437,52 @@ mod tests {
             b"later\n"
         );
         assert!(repo.load_status().unwrap().is_empty());
+    }
+
+    #[test]
+    fn preview_merge_reports_conflicts_without_touching_head_index_or_worktree() {
+        let scratch = ScratchRepository::new();
+        let repo = &scratch.repo;
+        let base = scratch.commit_file("shared", b"base\n", "Base");
+        let main = scratch.commit_file("shared", b"main\n", "Main");
+        repo.create_branch("topic", &base, true).unwrap();
+        let clean = scratch.commit_file("other", b"new\n", "Other file");
+        assert_eq!(
+            repo.preview_merge(&clean, &main).unwrap(),
+            MergePreview::Clean
+        );
+        assert_eq!(
+            repo.preview_merge(&clean, &base).unwrap(),
+            MergePreview::UpToDate
+        );
+        assert_eq!(
+            repo.preview_merge(&base, &clean).unwrap(),
+            MergePreview::Clean
+        );
+        let topic = scratch.commit_file("shared", b"topic\n", "Topic");
+        std::fs::write(repo.workdir().join("shared"), b"staged\n").unwrap();
+        repo.stage(&["shared"]).unwrap();
+        std::fs::write(repo.workdir().join("shared"), b"unstaged\n").unwrap();
+        let status = repo.load_status().unwrap();
+        let index = std::fs::read(repo.repo.path().join("index")).unwrap();
+        assert_eq!(
+            repo.preview_merge(&topic, &main).unwrap(),
+            MergePreview::Conflicts(vec!["shared".into()])
+        );
+        assert_eq!(
+            std::fs::read(repo.repo.path().join("index")).unwrap(),
+            index
+        );
+        assert_eq!(
+            std::fs::read(repo.workdir().join("shared")).unwrap(),
+            b"unstaged\n"
+        );
+        assert_eq!(repo.repo.state(), git2::RepositoryState::Clean);
+        assert_eq!(
+            repo.repo.head().unwrap().target(),
+            Some(parse_oid(&topic).unwrap())
+        );
+        assert_eq!(repo.load_status().unwrap(), status);
     }
 
     #[test]

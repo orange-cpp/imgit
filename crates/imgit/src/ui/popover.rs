@@ -503,6 +503,14 @@ impl Cx<'_> {
         self.state.popovers.state().y += height;
     }
 
+    pub fn popover_separator(&mut self) {
+        let state = *self.state.popovers.state();
+        let (min, max) = self.popover_row_rect(&state, 1.0);
+        self.window_draw_list()
+            .add_rect_filled(min, max, self.palette.ink(0.18), 0.0);
+        self.popover_padding(1.0);
+    }
+
     /// `li.lfs-option > a`: 12px text with 6px 12px padding (29.14px rows), tinted on hover.
     pub fn popover_menu_item(&mut self, text: &str) -> bool {
         const HEIGHT: f32 = 6.0 + 17.1429 + 6.0;

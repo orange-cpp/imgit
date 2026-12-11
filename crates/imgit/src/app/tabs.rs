@@ -398,9 +398,7 @@ impl Application {
             self.push_new_tab(filter);
         }
         self.push_new_tab(String::new());
-        self.active_tab = Some(self.tabs.len() - 1);
-        self.repo_management_open = false;
-        self.preferences_open = false;
+        self.show_tab(Some(self.tabs.len() - 1));
     }
 
     pub(crate) fn active_new_tab_id(&self) -> Option<u64> {
@@ -437,7 +435,7 @@ impl Application {
             tab.repo()
                 .is_some_and(|repo| repo.workdir == workdir || repo.root_workdir == workdir)
         }) {
-            self.active_tab = Some(index);
+            self.show_tab(Some(index));
             return;
         }
         let prepared = self.startup_repositories.remove(path).and_then(|receiver| {
@@ -466,7 +464,7 @@ impl Application {
             self.tabs.push(Tab { id, content });
             self.tabs.len() - 1
         };
-        self.active_tab = Some(index);
+        self.show_tab(Some(index));
         self.group_worktree_tab(index);
 
         self.recent_repos.retain(|recent| *recent != workdir);
@@ -613,10 +611,10 @@ impl Application {
         let Some(active) = self.active_tab else {
             return;
         };
-        if self.tabs.is_empty() {
-            self.active_tab = None;
-        } else if active > index || active >= self.tabs.len() {
-            self.active_tab = Some(active.saturating_sub(1));
+        if active == index {
+            self.show_tab(self.tabs.len().checked_sub(1).map(|last| index.min(last)));
+        } else if active > index {
+            self.active_tab = Some(active - 1);
         }
     }
 
@@ -657,6 +655,13 @@ impl Application {
         }
     }
 
+    /// Shows the selected tab, or the default New Tab page when no tab is selected.
+    pub fn show_tab(&mut self, index: Option<usize>) {
+        self.active_tab = index;
+        self.preferences_open = false;
+        self.repo_management_open = false;
+    }
+
     /// Selects the tab `direction` (+1 / -1) steps away, wrapping round.
     pub fn select_adjacent_tab(&mut self, direction: isize) {
         let count = self.tabs.len() as isize;
@@ -667,7 +672,7 @@ impl Application {
             || if direction < 0 { count - 1 } else { 0 },
             |index| (index as isize + direction).rem_euclid(count),
         );
-        self.active_tab = Some(next as usize);
+        self.show_tab(Some(next as usize));
     }
 
     // Tab groups

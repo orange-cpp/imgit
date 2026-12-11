@@ -1,8 +1,13 @@
 //! The file view (diff, hunks, split, blame gutter) and the diff editor shared with the File History view.
 
+mod selection;
+use selection::{Selection, TextSelection};
+
 use std::collections::HashMap;
 
-use dear_imgui_rs::{ListClipper, MouseButton, MouseCursor, StyleVar, WindowFlags, sys};
+use dear_imgui_rs::{
+    ListClipper, MouseButton, MouseCursor, StyleColor, StyleVar, WindowFlags, sys,
+};
 use imgit_app::RepoState;
 use imgit_app::repo_state::{DiffMode, DiffSource, DiffTarget, WIP_SHA};
 use imgit_app::syntax::SyntaxDiff;
@@ -20,7 +25,7 @@ use crate::ui::panels::file_editor::{navigate_from_editor, open_file_editor};
 pub(super) use crate::ui::panels::view_toolbar::TOOLBAR_H;
 use crate::ui::panels::view_toolbar::layout_toolbar;
 use crate::ui::widgets::file_name;
-use crate::ui::{Cx, Vec2, vec2};
+use crate::ui::{Cx, Rect, Vec2, vec2};
 
 // The file view: a 36px header, a 53px toolbar row, then Monaco's diff editor with Consolas 12px on 16px lines
 // (by default: the Editor preferences, `code_style()`).
@@ -34,7 +39,6 @@ const NEW_NUMBERS_RIGHT: f32 = 66.0;
 const TEXT_X: f32 = 76.0;
 /// `.diffViewport`: the original / modified overview rulers, 15px each.
 const DIFF_RULER_W: f32 = 30.0;
-const DECORATIONS_RULER_W: f32 = 14.0;
 // The file view's blame gutter: the avatar column before the numbers, then (with the columns on) the commit's
 // summary and date, then the 2px bar in the commit's colour before the text.
 /// The avatar's centre.
@@ -67,6 +71,10 @@ struct EditorMemory {
     anchor: Option<usize>,
     /// The diff `anchor` was clicked in.
     anchor_revision: Option<Revision>,
+    /// Width submitted by the visible rows, used to enable the horizontal scrollbar on the next frame.
+    row_width: f32,
+    text: TextSelection,
+    selection_view: Option<(DiffMode, bool)>,
 }
 
 impl EditorMemory {
@@ -76,6 +84,7 @@ impl EditorMemory {
         if self.anchor_revision != revision {
             self.anchor_revision = revision;
             self.anchor = None;
+            self.text = TextSelection::default();
         }
     }
 }
@@ -122,11 +131,14 @@ struct Row<'a> {
     segment: usize,
 }
 
-impl Row<'_> {
+impl<'a> Row<'a> {
     /// Whether either side is an addition or a deletion.
     fn changed(&self) -> bool {
         self.left.is_some_and(|line| line.changed())
             || self.right.is_some_and(|line| line.changed())
+    }
+    fn side(&self, right: bool) -> Option<LineRef<'a>> {
+        if right { self.right } else { self.left }
     }
 }
 
@@ -164,31 +176,9 @@ pub(super) fn set_tab_size(font: Font, font_px: f32, tab_size: u32) {
     }
 }
 
-/// The window's scrollbar thickness (`ImGui::GetStyle().ScrollbarSize`) and item spacing.
-fn style_scrollbar_size() -> f32 {
-    // SAFETY: only called while a frame is open (the callers hold a `Cx`), so the style exists; one float read.
-    unsafe { (*sys::igGetStyle()).ScrollbarSize }
-}
-
 pub(super) fn style_item_spacing_x() -> f32 {
-    // SAFETY: as for `style_scrollbar_size`.
+    // SAFETY: only called while a frame is open, so the style exists.
     unsafe { (*sys::igGetStyle()).ItemSpacing.x }
-}
-
-/// The right edge of the current window's visible content: its right edge less the vertical scrollbar,
-/// whatever the horizontal scroll.
-fn visible_right(cx: &Cx<'_>) -> f32 {
-    // SAFETY: a window is current while its contents are drawn (the only caller runs inside the editor's child
-    // window); one float of it is read.
-    let scrollbar = unsafe {
-        let window = sys::igGetCurrentWindow();
-        if window.is_null() {
-            0.0
-        } else {
-            (*window).ScrollbarSizes.x
-        }
-    };
-    cx.ui.window_pos()[0] + cx.ui.window_size()[0] - scrollbar
 }
 
 /// Preferences -> Editor as the code is drawn: the face and size, Monaco's line height for the size (16px at
@@ -617,27 +607,25 @@ struct Env<'a> {
     text_offset: f32,
     file_text_x: f32,
     window_hovered: bool,
+    selection: Option<Selection>,
 }
 
 impl Env<'_> {
     /// A row's line of code, coloured by its syntax (the add / delete backgrounds are drawn under it). Wrapped,
     /// the row shows its segment: the line shifted left by the segments before it, clipped to the column.
-    fn code_text(
-        &self,
-        cx: &Cx<'_>,
-        body: DrawList<'_>,
-        x: f32,
-        line_top: f32,
-        segment: usize,
-        line: &LineRef<'_>,
-    ) {
-        let shift = segment as f32 * self.wrap_w;
+    fn code_text(&self, cx: &Cx<'_>, body: DrawList<'_>, pos: Vec2, row: &Row<'_>, right: bool) {
+        let Some(line) = row.side(right) else { return };
+        let (x, line_top) = (pos.x, pos.y);
+        let shift = row.segment as f32 * self.wrap_w;
         if self.word_wrap {
             body.push_clip_rect(
                 vec2(x, line_top),
                 vec2(x + self.wrap_w, line_top + self.line_h),
                 true,
             );
+        }
+        if let Some(selection) = self.selection.filter(|s| s.right == right) {
+            selection.highlight(cx, self, body, vec2(x - shift, line_top), line);
         }
         if self.show_whitespace && line.changed() {
             draw_whitespace(
@@ -722,13 +710,6 @@ struct BlameHits<'a> {
     clicked: Option<&'a BlameHunk>,
 }
 
-/// What the rows of the child window left for the rest of the editor.
-struct Painted<'a> {
-    view_h: f32,
-    scroll_y: f32,
-    hits: BlameHits<'a>,
-}
-
 /// The tint of a Stage / Unstage button: `tone` at 20% (30% hovered), a 1px border, `label` in the text colour.
 fn draw_tone_button(
     cx: &Cx<'_>,
@@ -784,7 +765,7 @@ fn draw_hunk_header(
         p.green
     };
     let bw = cx.text_size(cx.fonts.regular, FONT_SIZE_ROW, label).x + cx.px(12.0);
-    let bmin = vec2(visible_right(cx) - bw - cx.px(6.0), pos.y);
+    let bmin = vec2(env.content_right - bw - cx.px(6.0), pos.y);
     let bmax = vec2(bmin.x + bw, pos.y + env.line_h);
     cx.set_cursor(bmin);
     let _id = ui.push_id(row.hunk);
@@ -900,7 +881,7 @@ fn draw_blame_row<'a>(
         number_of(row, line.line.new_lineno),
         false,
     );
-    env.code_text(cx, body, text_x, pos.y, row.segment, &line);
+    env.code_text(cx, body, vec2(text_x, pos.y), row, false);
     env.text_width(cx, &line)
 }
 
@@ -921,10 +902,9 @@ fn draw_file_row(cx: &Cx<'_>, env: &Env<'_>, body: DrawList<'_>, row: &Row<'_>, 
     env.code_text(
         cx,
         body,
-        env.base_x + cx.px(env.file_text_x),
-        pos.y,
-        row.segment,
-        &line,
+        vec2(env.base_x + cx.px(env.file_text_x), pos.y),
+        row,
+        false,
     );
     env.text_width(cx, &line)
 }
@@ -991,7 +971,15 @@ fn draw_split_row(
             vec2(x0 + cx.px(43.0), pos.y),
             vec2(x1, pos.y + env.line_h),
             true,
-            || env.code_text(cx, body, x0 + cx.px(43.0), pos.y, row.segment, &line),
+            || {
+                env.code_text(
+                    cx,
+                    body,
+                    vec2(x0 + cx.px(FILE_TEXT_X), pos.y),
+                    row,
+                    side == 1,
+                )
+            },
         );
     }
 }
@@ -1090,10 +1078,9 @@ fn draw_inline_row(
     env.code_text(
         cx,
         body,
-        env.base_x + cx.px(TEXT_X),
-        pos.y,
-        row.segment,
-        &line,
+        vec2(env.base_x + cx.px(TEXT_X), pos.y),
+        row,
+        false,
     );
     env.text_width(cx, &line)
 }
@@ -1140,6 +1127,11 @@ pub fn draw_diff_editor<'a>(
     };
     let mut memory = cx.state.diff_editors.take(options.id);
     memory.follow_revision(diff.revision);
+    let view = (options.mode, options.file_view);
+    if memory.selection_view != Some(view) {
+        memory.selection_view = Some(view);
+        memory.text = TextSelection::default();
+    }
     let clicked = draw_lines(cx, diff, min, max, options, &mut memory);
     cx.state.diff_editors.put(options.id, memory);
     clicked
@@ -1172,10 +1164,12 @@ fn draw_lines<'a>(
     } else {
         TEXT_X
     };
-    // Word wrap: the text column's width, in whole characters (less the vertical scrollbar).
+    let rulers_w = cx.px(DIFF_RULER_W);
+    let content_right = max.x - rulers_w;
+    let view_w = content_right - min.x;
+    // Word wrap: the text column's width, in whole characters.
     let mut wrap_w = 0.0;
     if options.word_wrap {
-        let view_w = max.x - cx.px(DIFF_RULER_W) - min.x - style_scrollbar_size();
         let column_w = if split {
             view_w / 2.0 - cx.px(43.0)
         } else {
@@ -1196,8 +1190,6 @@ fn draw_lines<'a>(
         None
     };
     let line_h = cx.px(code.line_h);
-    let rulers_w = cx.px(DIFF_RULER_W);
-    let content_right = max.x - rulers_w;
     let line_staging = options.selected_lines.is_some() && !split && !options.file_view;
     let mut staging = options
         .selected_lines
@@ -1219,21 +1211,19 @@ fn draw_lines<'a>(
     let file_view = options.file_view;
     // The file view with a blame gutter: the avatar column, the numbers, the commit columns, the bar, the text.
     cx.set_cursor(min);
-    let flags = if word_wrap {
-        WindowFlags::empty()
-    } else {
-        WindowFlags::HORIZONTAL_SCROLLBAR
-    };
-    let painted = ui
+    let mut flags = WindowFlags::NO_SCROLLBAR;
+    if !word_wrap && memory.row_width > view_w {
+        flags |= WindowFlags::ALWAYS_HORIZONTAL_SCROLLBAR;
+    }
+    let (hits, child) = ui
         .child_window(options.id)
         .size([content_right - min.x, max.y - min.y])
         .flags(flags)
         .build(ui, || {
             let _spacing = ui.push_style_var(StyleVar::ItemSpacing([style_item_spacing_x(), 0.0]));
             let body = cx.window_draw_list();
-            let view_h = ui.window_height();
             let scroll_y = ui.scroll_y();
-            let env = Env {
+            let mut env = Env {
                 diff,
                 colours,
                 code,
@@ -1246,7 +1236,11 @@ fn draw_lines<'a>(
                 text_offset,
                 file_text_x,
                 window_hovered: ui.is_window_hovered(),
+                selection: None,
             };
+            let half = view_w / 2.0;
+            memory.text.update(cx, &env, &rows, split.then_some(half));
+            env.selection = memory.text.range;
             if (scroll_prev || scroll_next)
                 && let Some(target) = change_target(
                     &rows,
@@ -1264,7 +1258,6 @@ fn draw_lines<'a>(
                 .find(|line| line.line.origin == LineOrigin::Added)
                 .and_then(|line| line.line.new_lineno)
                 .unwrap_or(1);
-            let half = (content_right - min.x) / 2.0;
             let mut max_text = 0.0_f32;
             let mut hits = BlameHits::default();
             let mut clipper = ListClipper::new(rows.len()).items_height(line_h).begin(ui);
@@ -1309,16 +1302,10 @@ fn draw_lines<'a>(
                     ]);
                 }
             }
-            Painted {
-                view_h,
-                scroll_y,
-                hits,
-            }
-        });
-    let (view_h, scroll_y, hits) = match painted {
-        Some(painted) => (painted.view_h, painted.scroll_y, painted.hits),
-        None => (0.0, 0.0, BlameHits::default()),
-    };
+            memory.row_width = max_text + cx.px(text_offset + 40.0);
+            // SAFETY: inside the child build. ImGui owns this window throughout the frame.
+            (hits, unsafe { sys::igGetCurrentWindow() })
+        })?;
     let content_h = rows.len() as f32 * line_h;
     if let Some((hunk, hmin, hmax)) = hits.hovered {
         let tip = format!(
@@ -1331,12 +1318,42 @@ fn draw_lines<'a>(
         cx.styled_tooltip(hmin, hmax, &tip, false);
     }
 
-    // The modified editor's decorations ruler (14px, a 1px left border) and the diff overview: the visible
-    // range in rgba(121,121,121,.4), deletions in the original (left) half, insertions in the modified half.
-    let ruler_x = content_right - cx.px(DECORATIONS_RULER_W);
+    // Use the overview itself as the vertical scrollbar. Paint the change markers over its thumb.
+    let track = Rect::new(vec2(content_right, min.y), max);
+    let _id = ui.push_id(options.id);
+    let _padding = ui.push_style_var(StyleVar::ScrollbarPadding(0.0));
+    let _rounding = ui.push_style_var(StyleVar::ScrollbarRounding(0.0));
+    let _grab = ui.push_style_color(
+        StyleColor::ScrollbarGrab,
+        Color::from_rgba8(121, 121, 121, 102),
+    );
+    // SAFETY: the child was just built in this frame. ScrollbarEx uses the parent's draw list and
+    // item scope, and only borrows the local scroll value for the call.
+    unsafe {
+        let view = ((*child).InnerRect.Max.y - (*child).InnerRect.Min.y).max(1.0) as i64;
+        let range = (*child).ScrollMax.y as i64;
+        let mut scroll = (*child).Scroll.y as i64;
+        let held = sys::igScrollbarEx(
+            track.into(),
+            cx.id("##overview"),
+            sys::ImGuiAxis_Y as sys::ImGuiAxis,
+            &mut scroll,
+            view,
+            view + range,
+            0,
+        );
+        if held && range > 0 {
+            sys::igSetScrollY_WindowPtr(child, scroll as f32);
+        } else if ui.is_item_hovered() && ui.io().mouse_wheel() != 0.0 {
+            sys::igSetScrollY_WindowPtr(
+                child,
+                (scroll as f32 - ui.io().mouse_wheel() * line_h * 3.0).clamp(0.0, range as f32),
+            );
+        }
+    }
     draw.add_rect_filled(
-        vec2(ruler_x, min.y),
-        vec2(ruler_x + 1.0, max.y),
+        track.min,
+        vec2(content_right + 1.0, max.y),
         Color::from_rgba8(127, 127, 127, 77),
         0.0,
     );
@@ -1346,14 +1363,6 @@ fn draw_lines<'a>(
     } else {
         1.0
     };
-    let viewport_top = min.y + scroll_y * scale;
-    let viewport_h = area_h.min(view_h * scale);
-    draw.add_rect_filled(
-        vec2(content_right, viewport_top),
-        vec2(max.x, viewport_top + viewport_h),
-        Color::from_rgba8(121, 121, 121, 102),
-        0.0,
-    );
     for (i, row) in rows.iter().enumerate() {
         let y0 = min.y + i as f32 * line_h * scale;
         let y1 = y0 + (line_h * scale).max(1.0);
@@ -2105,6 +2114,86 @@ mod tests {
     }
 
     #[test]
+    fn dragging_in_code_copies_source_text_across_rows_and_wraps() {
+        use crate::shell::test_frame::TestFrames;
+        use crate::ui::raw;
+        use dear_imgui_rs::Key;
+
+        let mut diff = sample();
+        let long = "long_".repeat(14);
+        diff.hunks[0].lines = vec![
+            line(LineOrigin::Context, Some(1), Some(1), "αβ start"),
+            line(LineOrigin::Deleted, Some(2), None, "old"),
+            line(LineOrigin::Added, None, Some(2), &long),
+            line(LineOrigin::Added, None, Some(3), "\tend"),
+        ];
+        let size = vec2(480.0, 360.0);
+        for (mode, file_view) in [
+            (DiffMode::Inline, false),
+            (DiffMode::Split, false),
+            (DiffMode::Inline, true),
+        ] {
+            let mut frames = TestFrames::new();
+            let mut selected_lines = Vec::new();
+            let mut render = |cx: &mut Cx<'_>| {
+                let min = cx.cursor();
+                let mut options = DiffEditorOptions {
+                    mode,
+                    file_view,
+                    word_wrap: true,
+                    selected_lines: Some(&mut selected_lines),
+                    ..DiffEditorOptions::default()
+                };
+                draw_diff_editor(cx, Some(&diff), "", min, min + size, &mut options);
+            };
+            let mut start = Vec2::ZERO;
+            let mut end = Vec2::ZERO;
+            frames.draw(|cx| {
+                let min = cx.cursor();
+                let code = code_style(cx);
+                let x = if mode == DiffMode::Split {
+                    (size.x - DIFF_RULER_W) / 2.0 + FILE_TEXT_X
+                } else if file_view {
+                    FILE_TEXT_X
+                } else {
+                    TEXT_X
+                };
+                start = min
+                    + vec2(
+                        x + cx.text_size(code.font, code.size, "α").x,
+                        cx.px(code.line_h) / 2.0,
+                    );
+                end = min + vec2(x, size.y - 8.0);
+                render(cx);
+            });
+            frames.move_mouse(start.into());
+            frames.draw(&mut render);
+            frames.set_left_mouse(true);
+            frames.draw(&mut render);
+            frames.move_mouse(end.into());
+            frames.draw(&mut render);
+            frames.set_left_mouse(false);
+            frames.draw(&mut render);
+            frames.set_key(frames.shortcut_modifier(), true);
+            frames.set_key(Key::C, true);
+            frames.draw(|cx| {
+                render(cx);
+                let deleted = if !file_view && mode == DiffMode::Inline {
+                    "old\n"
+                } else {
+                    ""
+                };
+                let expected = format!("β start\n{deleted}{long}\n\tend\n");
+                assert_eq!(
+                    raw::clipboard_text(cx.ui).as_deref(),
+                    Some(expected.as_str())
+                );
+            });
+            assert!(selected_lines.is_empty());
+        }
+    }
+
+    #[test]
     fn clicking_the_editor_number_gutter_selects_the_changed_line() {
         use crate::shell::test_frame::TestFrames;
 
@@ -2517,6 +2606,69 @@ mod tests {
             assert_eq!(state.diff_mode, DiffMode::Split);
         })
         .unwrap();
+    }
+
+    #[test]
+    fn overview_scrolls_the_code_and_preserves_horizontal_scrolling() {
+        use crate::shell::test_frame::TestFrames;
+
+        let mut diff = sample();
+        let wide = "0123456789".repeat(12);
+        diff.hunks[0].lines = (1..=200)
+            .map(|n| line(LineOrigin::Context, Some(n), Some(n), &wide))
+            .collect();
+        let size = vec2(400.0, 200.0);
+        let mut frames = TestFrames::new();
+        let draw = |cx: &mut Cx<'_>| {
+            let min = cx.cursor();
+            draw_diff_editor(
+                cx,
+                Some(&diff),
+                "",
+                min,
+                min + size,
+                &mut DiffEditorOptions::default(),
+            );
+            // SAFETY: this test window has just built exactly one child, the code pane.
+            unsafe {
+                let children = &(*sys::igGetCurrentWindow()).DC.ChildWindows;
+                assert_eq!(children.Size, 1);
+                let child = *children.Data;
+                assert!(!(*child).ScrollbarY);
+                (
+                    min,
+                    (*child).Scroll.y,
+                    (*child).ScrollMax.y,
+                    (*child).ScrollbarX,
+                )
+            }
+        };
+        let mut state = (Vec2::ZERO, 0.0, 0.0, false);
+        let mut frame = |frames: &mut TestFrames| {
+            frames.draw(|cx| state = draw(cx));
+            state
+        };
+        frame(&mut frames);
+        let (min, scroll, range, horizontal) = frame(&mut frames);
+        assert!(horizontal && range > size.y);
+        assert_eq!(scroll, 0.0);
+
+        let grab = min + vec2(size.x - DIFF_RULER_W / 2.0, 2.0);
+        frames.move_mouse(grab.into());
+        frame(&mut frames);
+        frames.set_left_mouse(true);
+        frame(&mut frames);
+        frames.move_mouse((grab + vec2(0.0, size.y)).into());
+        frame(&mut frames);
+        assert_eq!(frame(&mut frames).1, range);
+        frames.move_mouse(grab.into());
+        frame(&mut frames);
+        frames.set_left_mouse(false);
+        assert_eq!(frame(&mut frames).1, 0.0);
+
+        frames.scroll_vertical(-1.0);
+        frame(&mut frames);
+        assert!(frame(&mut frames).1 > 0.0);
     }
 
     #[test]

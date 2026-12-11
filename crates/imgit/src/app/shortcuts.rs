@@ -89,7 +89,8 @@ impl Application {
             }
         }
         // The File menu accelerators work from text fields too.
-        if !(self.show_terminal_panel && self.terminal.focused) {
+        let tab_covered = self.preferences_open || self.repo_management_open;
+        if tab_covered || !(self.show_terminal_panel && self.terminal.focused) {
             if chord(cx, CTRL, Key::O) {
                 self.browse_for_repository(cx);
             }
@@ -112,7 +113,7 @@ impl Application {
                 self.close_active_tab();
                 return;
             }
-            if workdir.is_none() || !cx.ui.io().want_text_input() {
+            if tab_covered || workdir.is_none() || !cx.ui.io().want_text_input() {
                 if chord(cx, CTRL, Key::Tab) {
                     self.select_adjacent_tab(1);
                     return;
@@ -123,7 +124,7 @@ impl Application {
                 }
                 for (i, &key) in DIGITS.iter().enumerate().take(self.tabs.len()) {
                     if chord(cx, CTRL, key) {
-                        self.active_tab = Some(i);
+                        self.show_tab(Some(i));
                         return;
                     }
                 }

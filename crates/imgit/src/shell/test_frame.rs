@@ -2,7 +2,7 @@
 
 use std::sync::{MutexGuard, PoisonError};
 
-use dear_imgui_rs::{Key, MouseButton, TextureId};
+use dear_imgui_rs::{ClipboardBackend, Key, MouseButton, TextureId};
 use raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle,
 };
@@ -28,6 +28,19 @@ pub(crate) fn window_rect(_cx: &Cx<'_>, name: &std::ffi::CStr) -> Rect {
 }
 
 struct TestWindow;
+
+#[derive(Default)]
+struct TestClipboard(Option<String>);
+
+impl ClipboardBackend for TestClipboard {
+    fn get(&mut self) -> Option<String> {
+        self.0.clone()
+    }
+
+    fn set(&mut self, value: &str) {
+        self.0 = Some(value.to_owned());
+    }
+}
 
 impl HasWindowHandle for TestWindow {
     fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
@@ -91,6 +104,7 @@ impl TestFrames {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let mut context = Context::create();
+        context.set_clipboard_backend(TestClipboard::default());
         context.set_ini_filename(None::<String>).unwrap();
         context.io_mut().set_display_size([1400.0, 800.0]);
         context.io_mut().set_delta_time(0.1);

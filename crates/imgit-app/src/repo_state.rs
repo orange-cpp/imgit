@@ -3,6 +3,7 @@
 //! command in flight and the background status poll.
 
 mod file_history;
+mod merge_target;
 mod rebase;
 
 use std::collections::{HashMap, HashSet};
@@ -21,6 +22,7 @@ use crate::merge_tool::MergeTool;
 use crate::text::contains_ci;
 
 pub use file_history::FileHistoryView;
+pub use merge_target::MergeTarget;
 pub use rebase::{PlanRow, RebasePlan};
 
 /// The sha ImGit gives the uncommitted-changes row.
@@ -441,6 +443,7 @@ pub struct RepoState {
     /// The repository this one is a submodule of, while the submodule is open in its tab.
     pub parent: Option<Box<RepoState>>,
     pub history: History,
+    pub merge_target: MergeTarget,
     pub status: WorkDirStatus,
     pub layout: graph::Layout,
     /// Per row: the row whose branches it inherits.
@@ -648,6 +651,7 @@ impl RepoState {
             repo: repository,
             parent: None,
             history: History::default(),
+            merge_target: MergeTarget::default(),
             status: WorkDirStatus::default(),
             layout: graph::Layout::default(),
             child_ref_rows: Vec::new(),
@@ -868,6 +872,7 @@ impl RepoState {
             Err(error) => {
                 self.load_error = Some(error.to_string());
                 self.history = History::default();
+                self.merge_target = MergeTarget::default();
                 self.layout = graph::Layout::default();
                 self.child_ref_rows.clear();
                 self.ghost_ref_rows.clear();
@@ -875,6 +880,7 @@ impl RepoState {
                 return;
             }
         }
+        self.merge_target.refresh(&self.repo, &self.history);
         match snapshot.status {
             Ok(status) => self.status = status,
             Err(error) => {

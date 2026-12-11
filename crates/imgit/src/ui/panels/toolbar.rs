@@ -1,5 +1,7 @@
 //! The toolbar: undo / redo, pull / push, branch, stash, pop, terminal, search...
 
+mod merge_target;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -775,6 +777,9 @@ fn draw_bar(
     if let Some(target) = checkout {
         checkout_ref(cx, app, state, &target);
     }
+    if state.history.head_branch.is_some() {
+        merge_target::draw(cx, app, state, item_h, dropdown_y);
+    }
 
     // Centre: Undo Redo Pull▾ Push Branch Stash Pop | Terminal [LFS▾], centred in the space left of the
     // Actions / Search group.
@@ -1191,6 +1196,69 @@ mod tests {
             assert!(app.fuzzy.open && app.fuzzy.focus_requested);
             assert!(app.fuzzy.text.is_empty());
             assert_eq!(state.history.head_sha.as_deref(), Some(head.as_str()));
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn merge_target_uses_the_remote_default_and_opens_both_settings_pages() {
+        use crate::shell::test_frame::window_rect;
+        let (_scratch, repo, mut app, base) = toolbar_fixture();
+        repo.create_branch("feature/docs-update", &base, true)
+            .unwrap();
+        repo.add_remote("backup", "git@github.com:example/project.git")
+            .unwrap();
+        let target = "refs/remotes/backup/github-main";
+        for args in [
+            vec!["update-ref", target, &base],
+            vec!["symbolic-ref", "refs/remotes/backup/HEAD", target],
+        ] {
+            assert!(imgit_git::cli::run(repo.workdir(), &args, Default::default()).success());
+        }
+        app.open_repository(&repo.workdir().to_string_lossy());
+        let mut frames = TestFrames::new();
+        app.with_active(|app, state| {
+            assert_eq!(state.merge_target.reference.as_deref(), Some(target));
+            assert!(matches!(
+                state.merge_target.result,
+                Some(Ok(imgit_git::MergePreview::UpToDate))
+            ));
+            let render = |cx: &mut Cx<'_>, app: &mut Application, state: &mut RepoState| {
+                let bottom = cx.cursor().y + TOOLBAR_HEIGHT;
+                merge_target::draw(cx, app, state, TOOLBAR_HEIGHT, bottom);
+            };
+            for (page, from_bottom) in [("Connections", 55.0), ("Conflict Prevention", 20.0)] {
+                let mut button = Vec2::ZERO;
+                frames.draw(|cx| {
+                    button = cx.cursor() + vec2(24.0, TOOLBAR_HEIGHT / 2.0);
+                    render(cx, app, state);
+                });
+                frames.click_left(button, |cx| render(cx, app, state));
+                let mut action = Vec2::ZERO;
+                for _ in 0..2 {
+                    frames.draw(|cx| {
+                        render(cx, app, state);
+                        assert!(cx.ui.is_popup_open("##merge_target_menu"));
+                        let name = std::ffi::CString::new(format!(
+                            "##Popup_{:08x}",
+                            cx.id("##merge_target_menu")
+                        ))
+                        .unwrap();
+                        let rect = window_rect(cx, &name);
+                        action = vec2(rect.min.x + 90.0, rect.max.y - from_bottom);
+                    });
+                }
+                frames.click_left(action, |cx| render(cx, app, state));
+                assert!(app.preferences_open);
+                assert_eq!(app.preferences_page, page);
+                app.preferences_open = false;
+            }
+            let local = "refs/heads/feature/docs-update";
+            state.set_merge_target(Some(local)).unwrap();
+            let reopened = RepoState::new(Repository::open(repo.workdir()).unwrap());
+            assert_eq!(reopened.merge_target.reference.as_deref(), Some(local));
+            state.set_merge_target(None).unwrap();
+            assert_eq!(state.merge_target.reference.as_deref(), Some(target));
         })
         .unwrap();
     }

@@ -845,6 +845,7 @@ dependencies = [
  "imgit-syntax",
  "imgit-vt",
  "muda",
+ "percent-encoding",
  "raw-window-handle",
  "tempfile",
  "thiserror 2.0.21",

@@ -14,6 +14,78 @@ use super::store::{
 };
 use crate::app::toasts::ToastKind;
 
+pub(super) fn conflict_prevention_page(page: &mut Page<'_, '_>) {
+    let mut form = Form::new(page);
+    title(page, &mut form, "Conflict Prevention");
+    row(page, &mut form, "Merge target", |page, r| {
+        let Some(state) = page.app.active() else {
+            help(page, r, "Open a repository to select its merge target.");
+            return;
+        };
+        let label = |name: &str| {
+            name.strip_prefix("refs/heads/").map_or_else(
+                || format!("Remote · {}", name.trim_start_matches("refs/remotes/")),
+                |name| format!("Local · {name}"),
+            )
+        };
+        let mut options = vec!["Automatic".to_owned()];
+        options.extend(
+            state
+                .history
+                .refs
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        r.ref_type,
+                        imgit_git::RefType::LocalBranch | imgit_git::RefType::RemoteBranch
+                    )
+                })
+                .map(|r| label(&r.full_name)),
+        );
+        let selected = state
+            .merge_target
+            .configured
+            .as_deref()
+            .map(label)
+            .unwrap_or_else(|| options[0].clone());
+        let workdir = state.repo.workdir().to_owned();
+        page.native_select(
+            "##merge_target",
+            r.x(),
+            r.top,
+            320.0,
+            &selected,
+            &options,
+            move |_, app, choice| {
+                let Some(state) = app.active_mut().filter(|s| s.repo.workdir() == workdir) else {
+                    return;
+                };
+                let reference = choice
+                    .strip_prefix("Local · ")
+                    .map(|s| format!("refs/heads/{s}"))
+                    .or_else(|| {
+                        choice
+                            .strip_prefix("Remote · ")
+                            .map(|s| format!("refs/remotes/{s}"))
+                    });
+                if let Err(e) = state.set_merge_target(reference.as_deref()) {
+                    app.toasts.push_with_detail(
+                        ToastKind::Error,
+                        "Could not set merge target",
+                        e.to_string(),
+                    );
+                }
+            },
+        );
+        r.column = 34.0;
+        help(
+            page,
+            r,
+            "The toolbar checks committed changes against this branch. Automatic prefers the default branch on your remote.",
+        );
+    });
+}
+
 pub(super) fn gitflow_page(page: &mut Page<'_, '_>) {
     load_gitflow_draft(page.app);
     let mut form = Form::new(page);

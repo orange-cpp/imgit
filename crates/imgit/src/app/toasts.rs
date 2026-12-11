@@ -163,6 +163,10 @@ impl Toasts {
         }
     }
 
+    pub fn clear_history(&mut self) {
+        self.history.clear();
+    }
+
     /// How many of them are not read yet.
     #[must_use]
     pub fn unread(&self) -> usize {

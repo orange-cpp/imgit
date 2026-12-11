@@ -24,6 +24,7 @@ imgit-platform.workspace = true
 imgit-syntax.workspace = true
 imgit-vt.workspace = true
 anyhow = "1"
+percent-encoding = "2"
 # Gravatar downloads (the system's TLS stack: no C toolchain needed for the crypto).
 ureq = { version = "3", default-features = false, features = ["native-tls-no-default"] }
 thiserror.workspace = true

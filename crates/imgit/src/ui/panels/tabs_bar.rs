@@ -830,7 +830,7 @@ fn draw_tab_strip(
             },
         );
         if outcome.clicked {
-            app.active_tab = Some(i);
+            app.show_tab(Some(i));
         }
         if outcome.close {
             events.close_tab = Some(i);
@@ -887,7 +887,7 @@ fn draw_tab_strip(
         }
     }
     if let Some(label) = &default_tab_label {
-        tab_item(
+        let outcome = tab_item(
             cx,
             draw,
             tabs_end - scroll,
@@ -904,6 +904,9 @@ fn draw_tab_strip(
                 offset: 0.0,
             },
         );
+        if outcome.clicked {
+            app.show_tab(None);
+        }
     }
     (content_end - scroll).min(strip_max)
 }
@@ -1617,6 +1620,26 @@ mod tests {
     }
 
     #[test]
+    fn selecting_a_repository_tab_closes_repository_management() {
+        let (_scratch, _config, mut app) = named_tabs();
+        let mut frames = TestFrames::new();
+        let mut folder = Vec2::ZERO;
+        let mut first_tab = Vec2::ZERO;
+        frames.draw(|cx| {
+            let origin = cx.cursor();
+            folder = origin + vec2(cx.px(21.0), cx.px(TABS_BAR_HEIGHT / 2.0));
+            first_tab = folder + vec2(cx.px(48.0), 0.0);
+            draw_tabs_bar(cx, &mut app);
+        });
+        frames.click_left(folder, |cx| draw_tabs_bar(cx, &mut app));
+        assert!(app.repo_management_open);
+        assert_ne!(app.active_tab, Some(0));
+        frames.click_left(first_tab, |cx| draw_tabs_bar(cx, &mut app));
+        assert_eq!(app.active_tab, Some(0));
+        assert!(!app.repo_management_open);
+    }
+
+    #[test]
     fn overflowing_tabs_scroll_and_leave_the_bar_controls_clickable() {
         let (_scratch, _config, mut app) = named_tabs();
         for index in 0..3 {
@@ -1677,6 +1700,7 @@ mod tests {
         assert_eq!(app.panels.tabs_bar.scroll.offset, 0.0);
         frames.click_left(first, |cx| draw(cx, &mut app, None));
         assert_eq!(app.active_tab, Some(0));
+        assert!(!app.preferences_open);
 
         frames.click_left(add, |cx| draw(cx, &mut app, None));
         assert!(app.active_new_tab_id().is_some());
@@ -1887,6 +1911,7 @@ mod tests {
         }
         let mut frames = TestFrames::new();
         frames.draw(|cx| draw_tabs_bar(cx, &mut app));
+        app.preferences_open = true;
         app.tabs_list_requested = true;
         for _ in 0..3 {
             frames.draw(|cx| draw_tabs_bar(cx, &mut app));
@@ -1897,6 +1922,7 @@ mod tests {
         frames.set_key(Key::Enter, true);
         frames.draw(|cx| draw_tabs_bar(cx, &mut app));
         assert_eq!(app.active_tab, Some(0));
+        assert!(!app.preferences_open);
     }
 
     #[test]

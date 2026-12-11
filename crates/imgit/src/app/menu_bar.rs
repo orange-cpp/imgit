@@ -162,7 +162,7 @@ fn view_menu(cx: &Cx<'_>) -> MenuItems {
         .map(|i| {
             let mut select = item(cx, "", &format!("Ctrl+{i}"), move |_, app| {
                 if i - 1 < app.tabs.len() {
-                    app.active_tab = Some(i - 1);
+                    app.show_tab(Some(i - 1));
                 }
             });
             select.label = format!("Select Tab {i}");

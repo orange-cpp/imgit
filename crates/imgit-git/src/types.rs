@@ -112,6 +112,13 @@ pub struct Worktree {
     pub path: String,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum MergePreview {
+    UpToDate,
+    Clean,
+    Conflicts(Vec<String>),
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct History {
     /// Topological, newest first; may contain a `WorkDir` row and `Stash` rows.

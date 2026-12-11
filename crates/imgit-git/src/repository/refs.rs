@@ -88,6 +88,16 @@ impl Repository {
         Ok(())
     }
 
+    /// Full name of the remote-tracking branch named by the locally fetched remote HEAD.
+    #[must_use]
+    pub fn remote_default_ref(&self, remote: &str) -> Option<String> {
+        let head = self
+            .repo
+            .find_reference(&format!("refs/remotes/{remote}/HEAD"))
+            .ok()?;
+        head.symbolic_target_bytes().map(lossy)
+    }
+
     /// The repository's default branch: what `remote`'s HEAD points at (usually "origin"), else gitflow's main
     /// branch, else a local main or master; `None` when there is none.
     #[must_use]
@@ -99,13 +109,8 @@ impl Repository {
         };
         let prefix = format!("refs/remotes/{remote}/");
         let remote_default = self
-            .repo
-            .find_reference(&format!("{prefix}HEAD"))
-            .ok()
-            .and_then(|head| {
-                let symbolic = lossy(head.symbolic_target_bytes()?);
-                symbolic.strip_prefix(&prefix).map(str::to_owned)
-            });
+            .remote_default_ref(remote)
+            .and_then(|symbolic| symbolic.strip_prefix(&prefix).map(str::to_owned));
         remote_default
             .filter(|name| exists(name))
             .or_else(|| {
