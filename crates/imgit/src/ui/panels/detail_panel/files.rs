@@ -214,7 +214,7 @@ fn status_fa_icon(cx: &Cx<'_>, status: FileStatus) -> (&'static str, Color) {
     match status {
         FileStatus::Added | FileStatus::Untracked => ("fas:plus", p.green),
         FileStatus::Deleted => ("fas:minus", p.red),
-        FileStatus::Conflicted => ("fas:exclamation-triangle", p.red),
+        FileStatus::Conflicted => ("fas:exclamation-triangle", p.orange),
         // An unchanged file of View all files.
         FileStatus::Unknown => ("far:file", p.text_secondary),
         _ => ("fas:pencil", p.orange),
@@ -226,7 +226,7 @@ fn status_fa_icon(cx: &Cx<'_>, status: FileStatus) -> (&'static str, Color) {
 pub enum RowAction {
     /// "Stage File"
     Stage,
-    /// "Mark resolved" (a conflicted file): the same green button.
+    /// "Mark resolved" (a conflicted file).
     MarkResolved,
     /// "Unstage File"
     Unstage,
@@ -268,11 +268,10 @@ fn file_row(
     }
     let mut right = pos.x + width;
     if let (true, Some(action)) = (hovered, action) {
-        let unstage = action == RowAction::Unstage;
-        let button = if unstage {
-            "Unstage File"
-        } else {
-            "Stage File"
+        let (button, tone) = match action {
+            RowAction::Stage => ("Stage File", p.green),
+            RowAction::Unstage => ("Unstage File", p.red),
+            RowAction::MarkResolved => ("Mark resolved", p.orange),
         };
         let w = tone_button_width(cx, button);
         right = pos.x + width - cx.px(10.0) - w;
@@ -282,7 +281,7 @@ fn file_row(
             button,
             vec2(right, pos.y + cx.px(6.0)),
             cx.px(22.0),
-            if unstage { p.red } else { p.green },
+            tone,
             true,
         ) {
             result.action = true;
@@ -558,7 +557,7 @@ pub struct SectionHeader<'a> {
     pub width: f32,
     pub top_margin: f32,
     pub button_label: Option<&'a str>,
-    pub danger: bool,
+    pub button_tone: Color,
 }
 
 impl SectionHeader<'_> {
@@ -581,7 +580,7 @@ impl SectionHeader<'_> {
                 button_label,
                 vec2(pos.x + width - cx.px(15.0) - w, y + cx.px(12.0)),
                 cx.px(22.0),
-                if self.danger { p.red } else { p.green },
+                self.button_tone,
                 true,
             );
         }
@@ -789,7 +788,7 @@ mod tests {
                 width,
                 top_margin: 4.0,
                 button_label: Some("Unstage All"),
-                danger: true,
+                button_tone: cx.palette.red,
             };
             last = header.draw(cx, &mut collapsed);
             fired |= last.1;

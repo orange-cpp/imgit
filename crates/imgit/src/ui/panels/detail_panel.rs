@@ -4,6 +4,7 @@
 mod commit;
 mod controls;
 mod files;
+mod rebase;
 mod wip;
 
 use dear_imgui_rs::WindowFlags;

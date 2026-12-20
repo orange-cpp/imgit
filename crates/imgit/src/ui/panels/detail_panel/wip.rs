@@ -13,6 +13,7 @@ use super::controls::{
 use super::files::{
     FileList, ListEvent, ListKind, RowAction, SectionHeader, apply_events, build_tree,
 };
+use super::rebase::{draw_rebase_footer, rebase_header};
 use super::{State, stash_changes};
 use crate::app::application::Application;
 use crate::app::dialog::DialogKind;
@@ -278,11 +279,18 @@ pub fn draw_wip_panel(
     let draw = cx.window_draw_list();
     let origin = cx.cursor();
     let width = size.x;
-    prepare_form(state);
+    let rebasing = state.rebase_progress.is_some();
+    let extra = if let Some(progress) = &state.rebase_progress {
+        rebase_header(cx, state, progress, origin, width);
+        cx.px(33.0)
+    } else {
+        prepare_form(state);
+        0.0
+    };
 
     // Header (36px, border-bottom): the danger trash button and "N file changes on [branch]" centred in the
     // rest.
-    {
+    if !rebasing {
         let tmin = vec2(origin.x + cx.px(10.0), origin.y + cx.px(8.0));
         let tmax = vec2(tmin.x + cx.px(22.5), tmin.y + cx.px(19.0));
         cx.set_cursor(tmin);
@@ -353,7 +361,7 @@ pub fn draw_wip_panel(
             tree_view: &mut state.tree_view,
             origin_x: origin.x,
             width,
-            top: origin.y + cx.px(46.9),
+            top: origin.y + extra + cx.px(46.9),
             sort_x: origin.x + cx.px(10.0),
             semibold: true,
         },
@@ -361,13 +369,19 @@ pub fn draw_wip_panel(
 
     // The file sections share the room between the toolbar and the composer (310px from the bottom, more while
     // the commit options are open: their three rows sit above the commit button).
-    let options_extra = if !state.composer_stash && state.commit_options_open {
+    let options_extra = if !rebasing && !state.composer_stash && state.commit_options_open {
         cx.px(COMMIT_OPTION_ROW * 3.0)
     } else {
         0.0
     };
-    let composer_top = origin.y + size.y - cx.px(310.0) - options_extra;
-    let sections_top = origin.y + cx.px(71.0);
+    let sections_top = origin.y + extra + cx.px(71.0);
+    let composer_height = if rebasing {
+        cx.px(252.0)
+            .min((size.y - extra - cx.px(240.0)).max(cx.px(98.0)))
+    } else {
+        cx.px(310.0) + options_extra
+    };
+    let composer_top = origin.y + size.y - composer_height;
     let sections_bottom = composer_top - cx.px(5.0);
 
     struct SectionSpec<'a> {
@@ -375,39 +389,40 @@ pub fn draw_wip_panel(
         files: &'a [FileChange],
         kind: ListKind,
         button: Option<&'static str>,
-        danger: bool,
         action: RowAction,
     }
     let mut results: Vec<SectionEvents> = Vec::new();
-    let mut stage_all = false;
-    let mut unstage_all = false;
+    let mut bulk = None;
     {
         let status = &state.status;
         let mut specs = Vec::new();
-        if !status.conflicted.is_empty() {
+        if rebasing || !status.conflicted.is_empty() {
             specs.push(SectionSpec {
                 label: "Conflicted Files",
                 files: &status.conflicted,
                 kind: ListKind::Unstaged,
-                button: None,
-                danger: false,
+                button: rebasing.then_some("Mark All Resolved"),
                 action: RowAction::MarkResolved,
             });
         }
+        if !rebasing || !status.unstaged.is_empty() {
+            specs.push(SectionSpec {
+                label: "Unstaged Files",
+                files: &status.unstaged,
+                kind: ListKind::Unstaged,
+                button: (!rebasing).then_some("Stage All Changes"),
+                action: RowAction::Stage,
+            });
+        }
         specs.push(SectionSpec {
-            label: "Unstaged Files",
-            files: &status.unstaged,
-            kind: ListKind::Unstaged,
-            button: Some("Stage All Changes"),
-            danger: false,
-            action: RowAction::Stage,
-        });
-        specs.push(SectionSpec {
-            label: "Staged Files",
+            label: if rebasing {
+                "Resolved Files"
+            } else {
+                "Staged Files"
+            },
             files: &status.staged,
             kind: ListKind::Staged,
-            button: Some("Unstage All Changes"),
-            danger: true,
+            button: (!rebasing).then_some("Unstage All Changes"),
             action: RowAction::Unstage,
         });
         let mut headers = 0.0;
@@ -438,15 +453,15 @@ pub fn draw_wip_panel(
                 width,
                 top_margin: margin,
                 button_label: spec.button,
-                danger: spec.danger,
+                button_tone: match spec.action {
+                    RowAction::MarkResolved => p.orange,
+                    RowAction::Stage => p.green,
+                    RowAction::Unstage => p.red,
+                },
             }
             .draw(cx, &mut state.collapsed_sections);
             if clicked {
-                if spec.danger {
-                    unstage_all = true;
-                } else {
-                    stage_all = true;
-                }
+                bulk = Some(spec.action);
             }
             y += margin + cx.px(40.0);
             if !open {
@@ -501,14 +516,22 @@ pub fn draw_wip_panel(
             }
         }
     }
-    let staging =
-        stage_all || unstage_all || !stage_requests.is_empty() || !unstage_requests.is_empty();
+    let staging = bulk.is_some() || !stage_requests.is_empty() || !unstage_requests.is_empty();
     if staging && app.refuse_while_busy(state) {
         // A git command is running on the repository: nothing is staged meanwhile.
-    } else if stage_all {
+    } else if bulk == Some(RowAction::MarkResolved) {
+        let paths: Vec<_> = state
+            .status
+            .conflicted
+            .iter()
+            .map(|file| &file.path)
+            .collect();
+        let result = state.repo.stage(&paths);
+        app.run(state, "Mark all resolved", result, None);
+    } else if bulk == Some(RowAction::Stage) {
         let result = state.repo.stage_all();
         app.run(state, "Stage all", result, None);
-    } else if unstage_all {
+    } else if bulk == Some(RowAction::Unstage) {
         let result = state.repo.unstage_all();
         app.run(state, "Unstage all", result, None);
     } else if !stage_requests.is_empty() {
@@ -519,6 +542,16 @@ pub fn draw_wip_panel(
         app.run(state, "Unstage", result, None);
     }
 
+    if rebasing {
+        draw_rebase_footer(
+            cx,
+            app,
+            state,
+            vec2(origin.x, composer_top),
+            vec2(width, composer_height),
+        );
+        return;
+    }
     draw_composer(
         cx,
         app,
@@ -866,6 +899,103 @@ mod tests {
         let mut app = Application::with_config_directory(scratch.path().join("config"));
         app.open_repository(&repo.workdir().to_string_lossy());
         (scratch, app, base)
+    }
+
+    #[test]
+    fn rebase_conflict_actions_follow_the_index_and_finish_on_the_original_branch() {
+        use std::time::{Duration, Instant};
+        if !imgit_git::cli::available() {
+            return;
+        }
+        for action in ["Continue Rebase", "Skip Commit", "Abort Rebase"] {
+            let (_scratch, mut app, base) = working_copy();
+            let mut frames = TestFrames::new();
+            let original = app
+                .with_active(|app, state| {
+                    let repo = &state.repo;
+                    let branch = state.history.head_branch.clone().unwrap();
+                    repo.stage(&["file.txt"]).unwrap();
+                    let original = repo.commit("Replay me", false).unwrap();
+                    repo.create_branch("onto", &base, true).unwrap();
+                    let file = repo.workdir().join("file.txt");
+                    std::fs::write(&file, "Other\n").unwrap();
+                    repo.stage(&["file.txt"]).unwrap();
+                    let onto = repo.commit("Upstream", false).unwrap();
+                    repo.checkout_branch(&branch).unwrap();
+                    let output = imgit_git::cli::run(
+                        repo.workdir(),
+                        ["rebase", "--merge", "onto"],
+                        Default::default(),
+                    );
+                    assert_ne!(output.exit_code, 0);
+                    state.select_only(&base);
+                    state.refresh();
+                    let progress = state.rebase_progress.as_ref().expect(&output.text);
+                    assert_eq!(progress.branch, branch);
+                    assert_eq!(progress.onto, onto);
+                    assert_eq!(progress.step, Some((1, 1)));
+                    assert!(progress.message.contains("Replay me"));
+                    assert!(state.is_selected(imgit_app::WIP_SHA));
+                    assert_eq!(state.status.conflicted.len(), 1);
+                    let size = vec2(352.0, 720.0);
+                    let draw = |cx: &mut Cx<'_>, app: &mut Application, state: &mut RepoState| {
+                        super::super::draw_detail_panel(cx, app, state, size);
+                    };
+                    let mut origin = Vec2::ZERO;
+                    for _ in 0..2 {
+                        frames.draw(|cx| {
+                            origin = cx.cursor();
+                            draw(cx, app, state);
+                        });
+                    }
+                    if action == "Continue Rebase" {
+                        std::fs::write(&file, "Resolved\n").unwrap();
+                        std::fs::write(state.repo.workdir().join("unrelated"), "local").unwrap();
+                        state.refresh();
+                        frames.click_left(origin + vec2(310.0, 127.0), |cx| draw(cx, app, state));
+                        assert!(state.status.conflicted.is_empty());
+                        assert_eq!(state.status.staged.len(), 1);
+                        assert_eq!(state.status.unstaged[0].path, "unrelated");
+                    }
+                    if action == "Abort Rebase" {
+                        // Keeping the upstream version leaves no changes, but Git still needs a decision.
+                        std::fs::write(&file, "Other\n").unwrap();
+                        frames.click_left(origin + vec2(310.0, 161.0), |cx| draw(cx, app, state));
+                        assert!(state.status.is_empty());
+                        assert!(state.is_selected(imgit_app::WIP_SHA));
+                    }
+                    let x = if action == "Abort Rebase" {
+                        260.0
+                    } else {
+                        90.0
+                    };
+                    frames.click_left(origin + vec2(x, size.y - 30.0), |cx| draw(cx, app, state));
+                    assert_eq!(state.async_op.as_ref().unwrap().title, action);
+                    (branch, original, onto)
+                })
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while app.active().unwrap().busy() {
+                assert!(Instant::now() < deadline);
+                app.poll_async();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let state = app.active().unwrap();
+            assert!(
+                state.rebase_progress.is_none(),
+                "{:?}",
+                app.toasts.history()[0]
+            );
+            assert_eq!(state.history.head_branch.as_ref(), Some(&original.0));
+            match action {
+                "Abort Rebase" => assert_eq!(state.history.head_sha.as_ref(), Some(&original.1)),
+                "Skip Commit" => assert_eq!(state.history.head_sha.as_ref(), Some(&original.2)),
+                _ => assert_eq!(
+                    std::fs::read_to_string(state.repo.workdir().join("file.txt")).unwrap(),
+                    "Resolved\n"
+                ),
+            }
+        }
     }
 
     #[test]

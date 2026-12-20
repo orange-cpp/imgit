@@ -23,7 +23,7 @@ use crate::text::contains_ci;
 
 pub use file_history::FileHistoryView;
 pub use merge_target::MergeTarget;
-pub use rebase::{PlanRow, RebasePlan};
+pub use rebase::{PlanRow, RebasePlan, RebaseProgress};
 
 /// The sha ImGit gives the uncommitted-changes row.
 pub const WIP_SHA: &str = "WIP";
@@ -385,6 +385,7 @@ impl Default for InlineRef {
 struct StatusSnapshot {
     status: imgit_git::Result<WorkDirStatus>,
     operation_state: OperationState,
+    rebase_progress: Option<RebaseProgress>,
     /// [`Repository::refs_signature`]; `None`: it could not be read.
     refs_signature: Option<u64>,
     /// Read by the periodic poll only (a refresh loads them with the history): a checkout inside a submodule
@@ -414,9 +415,12 @@ fn read_status(repo: &Repository, with_submodules: bool) -> StatusSnapshot {
             let _ = repo.fill_stats(&mut status.unstaged, StatsSource::Unstaged, None);
         }
     }
+    let operation_state = repo.state();
     StatusSnapshot {
         status,
-        operation_state: repo.state(),
+        operation_state,
+        rebase_progress: (operation_state == OperationState::Rebase)
+            .then(|| RebaseProgress::read(repo)),
         refs_signature: repo.refs_signature().ok(),
         submodules: with_submodules.then(|| repo.submodules()),
     }
@@ -429,6 +433,7 @@ fn read_status_at(workdir: &std::path::Path) -> StatusSnapshot {
         Err(error) => StatusSnapshot {
             status: Err(error),
             operation_state: OperationState::None,
+            rebase_progress: None,
             refs_signature: None,
             submodules: None,
         },
@@ -451,6 +456,7 @@ pub struct RepoState {
     /// Per row without refs: the row whose refs it shows as ghost refs (its `child_ref_rows` entry).
     pub ghost_ref_rows: Vec<Option<usize>>,
     pub operation_state: OperationState,
+    pub rebase_progress: Option<RebaseProgress>,
     pub load_error: Option<String>,
     /// Full ref name forced into column 0.
     pub pinned_branch: Option<String>,
@@ -657,6 +663,7 @@ impl RepoState {
             child_ref_rows: Vec::new(),
             ghost_ref_rows: Vec::new(),
             operation_state: OperationState::None,
+            rebase_progress: None,
             load_error: None,
             pinned_branch: None,
             commit_limit: options.max_commits,
@@ -795,12 +802,12 @@ impl RepoState {
             return;
         };
         let had_wip = self.history.row_by_sha.contains_key(WIP_SHA);
-        let has_wip = !status.is_empty();
+        let has_wip = !status.is_empty() || snapshot.rebase_progress.is_some();
         // A ref moved, appeared or disappeared outside ImGit (a commit, checkout, fetch...): the rows are
         // stale.
         let refs_changed =
             snapshot.refs_signature.is_some() && snapshot.refs_signature != self.refs_signature;
-        if had_wip != has_wip || refs_changed {
+        if had_wip != has_wip || refs_changed || snapshot.rebase_progress != self.rebase_progress {
             // No second status read: this one already predates the history load.
             self.rebuild(snapshot);
             return;
@@ -889,7 +896,13 @@ impl RepoState {
             }
         }
         self.operation_state = snapshot.operation_state;
+        let new_step =
+            snapshot.rebase_progress.is_some() && self.rebase_progress != snapshot.rebase_progress;
+        self.rebase_progress = snapshot.rebase_progress;
         self.insert_wip_row();
+        if new_step {
+            self.select_only(WIP_SHA);
+        }
         // A pending scroll request still points at the old rows: the WIP row in front moved them by one.
         let has_wip = self.history.row_by_sha.contains_key(WIP_SHA);
         self.scroll_to_row = self.scroll_to_row.and_then(|row| match (had_wip, has_wip) {
@@ -922,7 +935,7 @@ impl RepoState {
 
     /// Puts the uncommitted-changes row in front of the commits when there are changes.
     fn insert_wip_row(&mut self) {
-        if self.status.is_empty() {
+        if self.status.is_empty() && self.rebase_progress.is_none() {
             return;
         }
         let history = &mut self.history;
