@@ -1,5 +1,6 @@
 //! The file view (diff, hunks, split, blame gutter) and the diff editor shared with the File History view.
 
+pub(crate) mod image_preview;
 mod selection;
 use selection::{Selection, TextSelection};
 
@@ -61,6 +62,11 @@ const EDITOR_TEXT: Ink = Ink::alpha_255(255);
 #[derive(Default)]
 pub struct DiffEditors {
     editors: HashMap<String, EditorMemory>,
+    pub(crate) preview: image_preview::Preview,
+}
+
+pub(super) fn is_image(diff: &FileDiff) -> bool {
+    image_preview::format(diff).is_some() && (diff.binary || diff.hunks.is_empty())
 }
 
 #[derive(Default)]
@@ -1095,6 +1101,12 @@ pub fn draw_diff_editor<'a>(
     max: Vec2,
     options: &mut DiffEditorOptions<'a>,
 ) -> Option<&'a BlameHunk> {
+    if error.is_empty()
+        && let Some(diff) = diff
+        && image_preview::draw(cx, diff, Rect::new(min, max), options.file_view)
+    {
+        return None;
+    }
     let usable = if error.is_empty() {
         diff.filter(|diff| !diff.binary && !diff.hunks.is_empty())
     } else {
@@ -1761,7 +1773,10 @@ fn draw_contents(
         }
     }
     // UTF-8: a 10px text-disabled dropdown button, 5px padding.
-    encoding_button(cx, app, draw, origin.y, encoding_right, true);
+    let image = state.diff.as_ref().is_some_and(is_image);
+    if !image {
+        encoding_button(cx, app, draw, origin.y, encoding_right, true);
+    }
 
     // Toolbar row
     let bar_y = origin.y + cx.px(HEADER_H + 10.0);
@@ -1789,8 +1804,11 @@ fn draw_contents(
     }
     view_widths.push(toggle_width(cx, Some("File View"), None));
     view_widths.push(toggle_width(cx, Some("Diff View"), None));
-    let tool_widths: Vec<f32> = TOOL_BUTTONS
+    let tools = TOOL_BUTTONS
         .iter()
+        .filter(|button| !image || button.tool == Tool::History);
+    let tool_widths: Vec<f32> = tools
+        .clone()
         .map(|button| cx.px(button.gap) + toggle_width(cx, button.label, button.icon))
         .collect();
     let view_width: f32 = view_widths.iter().sum();
@@ -1799,14 +1817,21 @@ fn draw_contents(
         size.x,
         cx.scale,
         &[
-            (cx.px(10.0), &[edit_width]),
+            (
+                cx.px(10.0),
+                if image {
+                    &[]
+                } else {
+                    std::slice::from_ref(&edit_width)
+                },
+            ),
             (((size.x - view_width) / 2.0).round(), &view_widths),
             (size.x - cx.px(10.0) - tools_width, &tool_widths),
         ],
     );
     let bar_origin = vec2(origin.x, bar_y);
     let (mut scroll_prev, mut scroll_next) = (false, false);
-    {
+    if !image {
         // .btn-xs.btn-primary with far:pencil: "Edit in Working Directory" for commits, "Edit This File" for
         // the working directory.
         let label = edit_label;
@@ -1867,7 +1892,9 @@ fn draw_contents(
         None,
     ) {
         state.file_view = true;
-        state.reload_diff();
+        if !image {
+            state.reload_diff();
+        }
     }
     if toggle_button(
         cx,
@@ -1879,9 +1906,11 @@ fn draw_contents(
         None,
     ) {
         state.file_view = false;
-        state.reload_diff();
+        if !image {
+            state.reload_diff();
+        }
     }
-    for (button, &pos) in TOOL_BUTTONS.iter().zip(&layout.groups[2]) {
+    for (button, &pos) in tools.zip(&layout.groups[2]) {
         let checked = match button.tool {
             Tool::Hunk => state.diff_mode == DiffMode::Hunk,
             Tool::Inline => state.diff_mode == DiffMode::Inline,

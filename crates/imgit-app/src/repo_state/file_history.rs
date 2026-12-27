@@ -115,7 +115,7 @@ impl RepoState {
             return;
         };
         let (path, sha) = (entry.path.clone(), entry.commit.sha.clone());
-        // The blame of the file as this commit left it (a deleted file has none).
+        // Only text left by this commit has lines to blame.
         let has_blame = entry.status != FileStatus::Deleted;
         view.selected = Some(index);
         view.selected_sha = Some(sha.clone());
@@ -123,12 +123,16 @@ impl RepoState {
         view.blame_data = None;
         view.blame_error = None;
         view.blame_sha = Some(sha.clone());
-        view.blame_loading = has_blame;
-        if has_blame {
+        view.blame_loading = false;
+        self.reload_file_history_diff();
+        if has_blame
+            && let Some(view) = &mut self.file_history
+            && view.diff.as_ref().is_some_and(|diff| !diff.binary)
+        {
+            view.blame_loading = true;
             view.blame_job =
                 Job::spawn(move || Repository::open(workdir)?.blame_file(&path, Some(&sha)));
         }
-        self.reload_file_history_diff();
     }
 
     /// Reloads the selected entry's diff (after a mode change).

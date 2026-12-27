@@ -314,6 +314,9 @@ pub struct FileDiff {
     pub path: String,
     pub hunks: Vec<DiffHunk>,
     pub binary: bool,
+    /// Lazy access to the actual files, including when a binary patch has no lines.
+    pub old_content: Option<crate::repository::DiffContent>,
+    pub new_content: Option<crate::repository::DiffContent>,
     pub stats: LineStats,
 }
 
