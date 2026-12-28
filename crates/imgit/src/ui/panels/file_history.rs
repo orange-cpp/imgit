@@ -11,7 +11,8 @@ use crate::theme::{Color, Palette};
 use crate::ui::menu::popup_menu;
 use crate::ui::panels::diff_view::{
     DiffEditorOptions, HEADER_H, TOOLBAR_H, close_cross, css_text_y, draw_diff_editor,
-    encoding_button, sha_color_index, style_item_spacing_x, view_toggle_button, view_toggle_width,
+    encoding_button, is_image, sha_color_index, style_item_spacing_x, view_toggle_button,
+    view_toggle_width,
 };
 use crate::ui::panels::menus::{file_history_commit_menu, jump_to_commit};
 use crate::ui::panels::view_toolbar::layout_toolbar;
@@ -423,7 +424,14 @@ fn draw_contents(
         state.close_file_history();
         return;
     }
-    encoding_button(cx, app, draw, origin.y, cross.x - cx.px(10.0), false);
+    if !state
+        .file_history
+        .as_ref()
+        .and_then(|view| view.diff.as_ref())
+        .is_some_and(is_image)
+    {
+        encoding_button(cx, app, draw, origin.y, cross.x - cx.px(10.0), false);
+    }
 
     // The commit list down the left, a border after it.
     let body_top = origin.y + h;
@@ -475,7 +483,10 @@ fn draw_contents(
         }
         return;
     };
-    if view.file_view && entry.status == FileStatus::Deleted {
+    if view.file_view
+        && entry.status == FileStatus::Deleted
+        && !view.diff.as_ref().is_some_and(is_image)
+    {
         note(cx, "The file was deleted in this commit.");
         return;
     }
@@ -553,6 +564,7 @@ fn draw_toolbar(
         return cx.px(TOOLBAR_H);
     };
     let (file_view, blame) = (view.file_view, view.blame);
+    let image = view.diff.as_ref().is_some_and(is_image);
     let fw = view_toggle_width(cx, Some("File View"), None);
     let dw = view_toggle_width(cx, Some("Diff View"), None);
     const MODES: [(&str, &str, &str, DiffMode); 3] = [
@@ -577,14 +589,16 @@ fn draw_toolbar(
     ];
     let bw = view_toggle_width(cx, Some("Blame"), None);
     let mut tool_widths = Vec::new();
-    if !file_view {
+    if !image && !file_view {
         tool_widths.extend(
             MODES
                 .iter()
                 .map(|(_, icon, _, _)| view_toggle_width(cx, None, Some(icon))),
         );
     }
-    tool_widths.push(bw + if file_view { 0.0 } else { cx.px(10.0) });
+    if !image {
+        tool_widths.push(bw + if file_view { 0.0 } else { cx.px(10.0) });
+    }
     let total: f32 = tool_widths.iter().sum();
     let layout = layout_toolbar(
         pane_w,
@@ -608,7 +622,9 @@ fn draw_toolbar(
         if let Some(view) = state.file_history.as_mut() {
             view.file_view = true;
         }
-        state.reload_file_history_diff();
+        if !image {
+            state.reload_file_history_diff();
+        }
     }
     if view_toggle_button(
         cx,
@@ -624,7 +640,12 @@ fn draw_toolbar(
             view.file_view = false;
             view.blame = false;
         }
-        state.reload_file_history_diff();
+        if !image {
+            state.reload_file_history_diff();
+        }
+    }
+    if image {
+        return layout.height;
     }
     let mut tool_positions = layout.groups[1].iter().map(|&pos| bar_origin + pos);
     if !file_view {

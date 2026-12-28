@@ -53,6 +53,11 @@ Rust on Dear ImGui and libgit2 · Windows, Linux and macOS
 Click a commit for its message, author, parents and changed files; click a file for its diff, inline or side by side,
 with the whole file or just the hunks. The working directory's changes stage and unstage from the same panel.
 
+Images open inline in the diff and file history. *Diff View* shows the before and after images side by side
+when both exist. Scroll to zoom, drag to pan, double-click to fit, or choose *1:1* for actual pixels.
+Previews support JPEG, PNG, GIF, BMP, ICO, WebP, TIFF, TGA, DDS, QOI, PNM, HDR and Farbfeld.
+Animated images show the first frame.
+
 ![A file's diff next to its commit](docs/images/diff.png)
 
 ### File history and blame

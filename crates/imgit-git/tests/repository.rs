@@ -13,6 +13,66 @@ use imgit_git::{
     RebaseStep, RefType, RepoState, Repository, ResetMode, Sha, StatsSource,
 };
 
+#[test]
+fn diff_content_tracks_each_binary_version() {
+    let scratch = Scratch::new();
+    let repo = &scratch.repo;
+    let path = "art [1].png";
+    let options = DiffOptions::default();
+    let check = |diff: imgit_git::FileDiff, before: Option<&str>, after: Option<&str>| {
+        assert!(diff.binary);
+        for (side, expected) in [(diff.old_content, before), (diff.new_content, after)] {
+            let bytes = side.map(|source| {
+                assert!(source.read(1).unwrap().is_none());
+                source.read(1024).unwrap().unwrap()
+            });
+            assert_eq!(bytes.as_deref(), expected.map(str::as_bytes));
+        }
+    };
+    scratch.write(path, "a\0");
+    check(
+        repo.workdir_file_diff(path, false, options).unwrap(),
+        None,
+        Some("a\0"),
+    );
+    let first = scratch.commit_file(path, "a\0", "add");
+    let second = scratch.commit_file(path, "b\0", "modify");
+    scratch.write(path, "c\0");
+    repo.stage(&[path]).unwrap();
+    scratch.write(path, "d\0");
+    check(
+        repo.commit_file_diff(&first, path, options).unwrap(),
+        None,
+        Some("a\0"),
+    );
+    check(
+        repo.commit_file_diff(&second, path, options).unwrap(),
+        Some("a\0"),
+        Some("b\0"),
+    );
+    check(
+        repo.workdir_file_diff(path, true, options).unwrap(),
+        Some("b\0"),
+        Some("c\0"),
+    );
+    check(
+        repo.workdir_file_diff(path, false, options).unwrap(),
+        Some("c\0"),
+        Some("d\0"),
+    );
+    check(
+        repo.compare_file_diff(&first, path, options).unwrap(),
+        Some("a\0"),
+        Some("d\0"),
+    );
+    fs::remove_file(scratch.root().join(path)).unwrap();
+    check(
+        repo.workdir_file_diff(path, false, options).unwrap(),
+        Some("c\0"),
+        None,
+    );
+}
+
 /// A repository in a temporary folder, on an unborn `main`, with its own identity.
 struct Scratch {
     dir: tempfile::TempDir,

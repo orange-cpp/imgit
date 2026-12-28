@@ -156,6 +156,7 @@ impl UiState {
         }
         // Before anything draws: the icons the cache has outgrown are freed now, none of this frame's.
         self.icons.begin_frame(&mut *shell.textures);
+        self.diff_editors.preview.begin_frame(shell.textures);
         let scale = shell.dpi_scale() * self.zoom;
         if !self.restyle && scale == self.styled_scale {
             return;
@@ -176,14 +177,15 @@ impl UiState {
         shell.set_background(palette.app_bg0.into());
     }
 
-    /// Whether background work a capture should wait for is still running (the avatar downloads).
+    /// Whether background work a capture should wait for is still running.
     #[must_use]
     pub fn busy(&self) -> bool {
-        self.avatars.pending()
+        self.avatars.pending() || self.diff_editors.preview.busy()
     }
 
     /// Stops the avatar worker and frees every texture the UI made. Call while the renderer is alive.
     pub fn shutdown(&mut self, textures: &mut dyn crate::gfx::Textures) {
+        self.diff_editors.preview.clear(textures);
         self.avatars.shutdown(textures);
         self.icons.clear(textures);
     }

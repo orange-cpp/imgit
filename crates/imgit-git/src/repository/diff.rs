@@ -1,6 +1,8 @@
 //! Diffs: what a commit changed, the working directory's changes, one file's hunks, line statistics.
 
 use std::collections::HashMap;
+use std::io::Read;
+use std::path::PathBuf;
 
 use super::{
     DiffOptions, Error, Repository, Result, change_from_delta, delta_path, lossy, trim_line_end,
@@ -58,7 +60,7 @@ impl Repository {
             .get_delta(0)
             .is_some_and(|delta| delta.status() == git2::Delta::Added);
         if diff.deltas().len() == 1 && !added {
-            return file_diff(&diff, 0, path);
+            return file_diff(self, &diff, 0, path, false);
         }
         // An added file may really be the new side of a rename: re-run over the whole tree with similarity
         // detection and pick the delta that ends at `path`.
@@ -70,8 +72,8 @@ impl Repository {
             .deltas()
             .position(|delta| delta.new_file().path_bytes() == Some(path.as_bytes()));
         match renamed {
-            Some(index) => file_diff(&full, index, path),
-            None => file_diff(&diff, 0, path),
+            Some(index) => file_diff(self, &full, index, path, false),
+            None => file_diff(self, &diff, 0, path, false),
         }
     }
 
@@ -89,7 +91,7 @@ impl Repository {
             .show_untracked_content(true)
             .recurse_untracked_dirs(true);
         let diff = self.workdir_diff(staged, &mut file_options)?;
-        file_diff(&diff, 0, path)
+        file_diff(self, &diff, 0, path, !staged)
     }
 
     /// Commit `sha` against the working directory (staged and unstaged changes, untracked files included): the
@@ -120,7 +122,7 @@ impl Repository {
         let diff = self
             .repo
             .diff_tree_to_workdir_with_index(Some(&tree), Some(&mut file_options))?;
-        file_diff(&diff, 0, path)
+        file_diff(self, &diff, 0, path, true)
     }
 
     /// Fills the `stats` of `changes` (matched by path) from the given diff source; `sha` is the commit of
@@ -227,16 +229,80 @@ pub(super) fn file_diff_options(path: &str, options: DiffOptions) -> git2::DiffO
     out
 }
 
+/// A regular file on one side of a diff. The object id pins a commit or index version even if
+/// the working tree or index changes before a background reader gets to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffContent {
+    path: PathBuf,
+    blob: Option<git2::Oid>,
+}
+
+impl DiffContent {
+    fn new(repo: &Repository, file: git2::DiffFile<'_>, on_disk: bool) -> Option<Self> {
+        if !matches!(
+            file.mode(),
+            git2::FileMode::Blob | git2::FileMode::BlobExecutable
+        ) {
+            return None;
+        }
+        Some(if on_disk {
+            Self {
+                path: repo.workdir().join(file.path()?),
+                blob: None,
+            }
+        } else {
+            Self {
+                path: repo.git_dir().to_owned(),
+                blob: Some(file.id()),
+            }
+        })
+    }
+
+    /// Read up to `limit` bytes without text conversion. Returns `None` if the file is larger.
+    pub fn read(&self, limit: usize) -> Result<Option<Vec<u8>>> {
+        if let Some(id) = self.blob {
+            let repo = git2::Repository::open(&self.path)?;
+            if repo.odb()?.read_header(id)?.0 > limit {
+                return Ok(None);
+            }
+            return Ok(Some(repo.find_blob(id)?.content().to_vec()));
+        }
+        let io_error = |source| Error::Io {
+            path: self.path.display().to_string(),
+            source,
+        };
+        let metadata = self.path.symlink_metadata().map_err(io_error)?;
+        if !metadata.is_file() || metadata.len() > limit as u64 {
+            return Ok(None);
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(&self.path)
+            .map_err(io_error)?
+            .take((limit as u64).saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(io_error)?;
+        Ok((bytes.len() <= limit).then_some(bytes))
+    }
+}
+
 /// The hunks of the diff's delta `index`; an empty diff of `path` when the diff has no such delta.
-fn file_diff(diff: &git2::Diff<'_>, index: usize, path: &str) -> Result<FileDiff> {
+fn file_diff(
+    repo: &Repository,
+    diff: &git2::Diff<'_>,
+    index: usize,
+    path: &str,
+    to_workdir: bool,
+) -> Result<FileDiff> {
     let mut result = FileDiff {
         revision: Some(Revision::next()),
         path: path.to_owned(),
         ..FileDiff::default()
     };
-    if index >= diff.deltas().len() {
+    let Some(delta) = diff.get_delta(index) else {
         return Ok(result);
-    }
+    };
+    result.old_content = DiffContent::new(repo, delta.old_file(), false);
+    result.new_content = DiffContent::new(repo, delta.new_file(), to_workdir);
     let Some(patch) = git2::Patch::from_diff(diff, index)? else {
         return Ok(result);
     };

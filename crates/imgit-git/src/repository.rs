@@ -27,7 +27,7 @@ pub use config::{
     global_config, global_config_bool, global_user_email, global_user_name, set_global_config,
     set_global_identity,
 };
-pub use diff::{LineHunk, diff_lines};
+pub use diff::{DiffContent, LineHunk, diff_lines};
 
 /// Why a repository operation failed. `Display` is the text the UI shows.
 #[derive(Debug, thiserror::Error)]
